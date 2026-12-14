@@ -105,6 +105,31 @@ namespace raijin
         std::uint64_t bid_volume(std::uint32_t price_tick) const noexcept;
         std::uint64_t ask_volume(std::uint32_t price_tick) const noexcept;
 
+        void set_strict_capacity(bool enabled) noexcept { strict_capacity_ = enabled; }
+        bool strict_capacity() const noexcept { return strict_capacity_; }
+        std::uint64_t capacity_reject_count() const noexcept { return capacity_reject_count_; }
+
+        struct QueueState
+        {
+            bool live = false;
+            bool is_buy = false;
+            std::uint32_t price_tick = 0;
+            std::uint32_t volume = 0;
+            std::uint32_t volume_ahead = 0;
+            std::uint32_t orders_ahead = 0;
+        };
+
+        struct LevelView
+        {
+            std::uint32_t price_tick = 0;
+            std::uint64_t volume = 0;
+        };
+
+        bool order_live(std::uint64_t order_id) const noexcept;
+        bool reduce_volume(std::uint64_t order_id, std::uint32_t new_volume) noexcept;
+        QueueState queue_state(std::uint64_t order_id) const noexcept;
+        void depth(std::uint32_t n, std::vector<LevelView> &bids, std::vector<LevelView> &asks) const;
+
     private:
         struct Locator
         {
@@ -124,7 +149,8 @@ namespace raijin
 
         AddResult add_order_slow(std::uint64_t order_id, std::uint32_t price_tick, std::uint32_t volume, bool is_buy,
                                  OrderType type, TimeInForce tif);
-        bool rest_order(const Order &order, bool is_buy) noexcept;
+        bool rest_order(const Order &order, bool is_buy);
+        void note_capacity_reject();
         void match_buy(Order &incoming) noexcept;
         void match_sell(Order &incoming) noexcept;
         void push_receipt(const ExecutionReceipt &receipt) noexcept;
@@ -149,6 +175,8 @@ namespace raijin
         std::uint32_t best_ask_;
         std::uint32_t bid_active_levels_ = 0;
         std::uint32_t ask_active_levels_ = 0;
+        bool strict_capacity_ = false;
+        std::uint64_t capacity_reject_count_ = 0;
         RingBuffer<ExecutionReceipt> *receipt_queue_;
     };
 }

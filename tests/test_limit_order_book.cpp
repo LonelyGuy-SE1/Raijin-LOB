@@ -4,6 +4,7 @@
 #include "../include/core/ring_buffer.hpp"
 #include "test_helpers.hpp"
 #include <fstream>
+#include <stdexcept>
 
 using namespace raijin;
 
@@ -592,6 +593,71 @@ TEST_F(LimitOrderBookTest, ModifyOrderFailsOnZeroVolume)
     EXPECT_TRUE(book->add_order(1, 5000, 100, true).accepted);
     const ModifyResult result = book->modify_order(1, 5100, 0);
     EXPECT_FALSE(result.valid);
+}
+
+TEST(LimitOrderBookCapacity, StrictModeThrowsWhenLevelQueueIsFull)
+{
+    BookConfig cfg{
+        .order_pool_capacity = 8,
+        .price_level_count = 64,
+        .level_queue_capacity = 2,
+        .max_order_id = 16};
+    LimitOrderBook book(cfg);
+    book.set_strict_capacity(true);
+    EXPECT_TRUE(book.add_order(1, 10, 1, true).accepted);
+    EXPECT_TRUE(book.add_order(2, 10, 1, true).accepted);
+    EXPECT_THROW(book.add_order(3, 10, 1, true), std::runtime_error);
+    EXPECT_EQ(book.capacity_reject_count(), 1u);
+}
+
+TEST(LimitOrderBookCapacity, NonStrictReportsDropAndCountsIt)
+{
+    BookConfig cfg{
+        .order_pool_capacity = 8,
+        .price_level_count = 64,
+        .level_queue_capacity = 2,
+        .max_order_id = 16};
+    LimitOrderBook book(cfg);
+    EXPECT_TRUE(book.add_order(1, 10, 1, true).accepted);
+    EXPECT_TRUE(book.add_order(2, 10, 1, true).accepted);
+    const AddResult dropped = book.add_order(3, 10, 4, true);
+    EXPECT_FALSE(dropped.accepted);
+    EXPECT_EQ(dropped.rested_volume, 0u);
+    EXPECT_EQ(dropped.dropped_volume, 4u);
+    EXPECT_FALSE(book.order_live(3));
+    EXPECT_EQ(book.capacity_reject_count(), 1u);
+}
+
+TEST(LimitOrderBookQueue, VolumeAheadFollowsFifoAndSurvivesReduce)
+{
+    BookConfig cfg{
+        .order_pool_capacity = 8,
+        .price_level_count = 64,
+        .level_queue_capacity = 8,
+        .max_order_id = 16};
+    LimitOrderBook book(cfg);
+    EXPECT_TRUE(book.add_order(1, 10, 5, true).accepted);
+    EXPECT_TRUE(book.add_order(2, 10, 7, true).accepted);
+    EXPECT_TRUE(book.add_order(3, 12, 4, true).accepted);
+    const auto front = book.queue_state(1);
+    const auto back = book.queue_state(2);
+    EXPECT_TRUE(front.live);
+    EXPECT_EQ(front.volume_ahead, 0u);
+    EXPECT_EQ(front.orders_ahead, 0u);
+    EXPECT_TRUE(back.live);
+    EXPECT_EQ(back.volume_ahead, 5u);
+    EXPECT_EQ(back.orders_ahead, 1u);
+    EXPECT_TRUE(book.reduce_volume(1, 2));
+    EXPECT_EQ(book.queue_state(2).volume_ahead, 2u);
+    EXPECT_EQ(book.queue_state(1).volume, 2u);
+    EXPECT_TRUE(book.order_live(1));
+    std::vector<LimitOrderBook::LevelView> bids;
+    std::vector<LimitOrderBook::LevelView> asks;
+    book.depth(2, bids, asks);
+    ASSERT_EQ(bids.size(), 2u);
+    EXPECT_EQ(bids[0].price_tick, 12u);
+    EXPECT_EQ(bids[1].price_tick, 10u);
+    EXPECT_EQ(bids[1].volume, 9u);
 }
 
 
