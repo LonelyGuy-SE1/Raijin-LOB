@@ -75,6 +75,17 @@ namespace raijin
             return count_ == 0;
         }
 
+        template <typename Fn>
+        void for_each(Fn &&fn) const noexcept
+        {
+            std::uint32_t current = head_;
+            for (std::uint32_t i = 0; i < count_; ++i)
+            {
+                fn(orders_[current]);
+                current = (current + 1) & mask_;
+            }
+        }
+
         void add_volume(std::uint32_t volume) noexcept
         {
             total_volume_ += volume;

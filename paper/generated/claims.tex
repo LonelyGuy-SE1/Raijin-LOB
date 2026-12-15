@@ -1,0 +1,18 @@
+% Generated from results.json. Do not edit by hand.
+
+The fitted branching ratio is 0.622. On the held-out half hour the Hawkes negative log-likelihood is -6389.4 against 7018.9 for a Poisson process with the training rates (0.8951 nats per event in favor of the Hawkes model). The time-rescaling KS statistic on that window is 0.082 (p=0.000, n=14979, mean increment 1.027). The test rejects an exact exponential-Hawkes fit. The likelihood comparison still favors Hawkes over Poisson.
+
+\paragraph{Confirmatory tests.}
+fill:jepa_pred>raw: difference 0.008 [-0.010, 0.026], paired t p=0.374, Holm p=1.000, Cohen dz=0.204, verdict not supported.
+fill:jepa_pred>ae: difference 0.008 [-0.016, 0.032], paired t p=0.494, Holm p=1.000, Cohen dz=0.156, verdict not supported.
+ahead:jepa_pred>raw: difference 0.004 [-0.018, 0.025], paired t p=0.738, Holm p=1.000, Cohen dz=0.076, verdict not supported.
+ahead:jepa_pred>ae: difference -0.010 [-0.023, 0.004], paired t p=0.156, Holm p=1.000, Cohen dz=-0.330, verdict not supported.
+dmid:jepa_pred>raw: difference -0.003 [-0.033, 0.028], paired t p=0.855, Holm p=1.000, Cohen dz=-0.041, verdict not supported.
+dmid:jepa_pred>ae: difference -0.013 [-0.021, -0.005], paired t p=0.003, Holm p=0.033, Cohen dz=-0.750, verdict not supported. The estimate is opposite the hypothesis and the unadjusted paired t-test is significant.
+ppo_jepa>ppo_raw: difference 5.779 [-6.317, 17.875], paired t p=0.330, Holm p=1.000, Cohen dz=0.224, verdict not supported.
+ppo_jepa>as: difference 35.096 [24.581, 45.611], paired t p=0.000, Holm p=0.000, Cohen dz=1.562, verdict supported.
+planner>ppo_raw: difference -31.112 [-42.571, -19.653], paired t p=0.000, Holm p=0.000, Cohen dz=-1.309, verdict not supported. The estimate is opposite the hypothesis and the unadjusted paired t-test is significant.
+planner>as: difference -0.958 [-9.580, 7.663], paired t p=0.818, Holm p=1.000, Cohen dz=-0.054, verdict not supported.
+latent_advantage_hawkes>poisson: difference 6.042 [-12.021, 24.105], paired t p=0.492, Holm p=1.000, Cohen dz=0.157, verdict not supported.
+planner_advantage_hawkes>poisson: difference 4.857 [-16.825, 26.540], paired t p=0.644, Holm p=1.000, Cohen dz=0.108, verdict not supported.
+

@@ -276,6 +276,135 @@ namespace raijin
         return price_tick < config_.price_level_count ? ask_levels_[price_tick].total_volume() : 0;
     }
 
+    void LimitOrderBook::note_capacity_reject()
+    {
+        ++capacity_reject_count_;
+        if (strict_capacity_)
+        {
+            throw std::runtime_error("order rejected: price-level queue or order pool is full");
+        }
+    }
+
+    bool LimitOrderBook::order_live(std::uint64_t order_id) const noexcept
+    {
+        if (!valid_order_id(order_id))
+        {
+            return false;
+        }
+        const Locator &locator = locators_[order_id];
+        if (locator.active == 0)
+        {
+            return false;
+        }
+        const OrderPool &pool = locator.side != 0 ? bid_pool_ : ask_pool_;
+        if (pool.generation(locator.index) != locator.generation)
+        {
+            return false;
+        }
+        return pool.get_order(locator.index).volume > 0;
+    }
+
+    bool LimitOrderBook::reduce_volume(std::uint64_t order_id, std::uint32_t new_volume) noexcept
+    {
+        if (!valid_order_id(order_id))
+        {
+            return false;
+        }
+        Locator &locator = locators_[order_id];
+        if (locator.active == 0)
+        {
+            return false;
+        }
+        OrderPool &pool = locator.side != 0 ? bid_pool_ : ask_pool_;
+        if (pool.generation(locator.index) != locator.generation)
+        {
+            locator.active = 0;
+            return false;
+        }
+        Order &order = pool.get_order(locator.index);
+        if (new_volume >= order.volume)
+        {
+            return false;
+        }
+        if (new_volume == 0)
+        {
+            return cancel_order(order_id);
+        }
+        const std::uint32_t delta = order.volume - new_volume;
+        PriceLevel &level = locator.side != 0 ? bid_levels_[order.price_tick] : ask_levels_[order.price_tick];
+        level.remove_volume(delta);
+        order.volume = new_volume;
+        return true;
+    }
+
+    LimitOrderBook::QueueState LimitOrderBook::queue_state(std::uint64_t order_id) const noexcept
+    {
+        QueueState state;
+        if (!order_live(order_id))
+        {
+            return state;
+        }
+        const Locator &locator = locators_[order_id];
+        const OrderPool &pool = locator.side != 0 ? bid_pool_ : ask_pool_;
+        const Order &order = pool.get_order(locator.index);
+        state.live = true;
+        state.is_buy = locator.side != 0;
+        state.price_tick = order.price_tick;
+        state.volume = order.volume;
+        const PriceLevel &level = state.is_buy ? bid_levels_[order.price_tick] : ask_levels_[order.price_tick];
+        bool found = false;
+        level.for_each([&](OrderRef ref) {
+            if (found)
+            {
+                return;
+            }
+            if (pool.generation(ref.index) != ref.generation)
+            {
+                return;
+            }
+            const Order &queued = pool.get_order(ref.index);
+            if (queued.volume == 0)
+            {
+                return;
+            }
+            if (queued.order_id == order_id)
+            {
+                found = true;
+                return;
+            }
+            state.volume_ahead += queued.volume;
+            state.orders_ahead += 1;
+        });
+        return state;
+    }
+
+    void LimitOrderBook::depth(std::uint32_t n, std::vector<LevelView> &bids, std::vector<LevelView> &asks) const
+    {
+        bids.clear();
+        asks.clear();
+        std::uint32_t tick = best_bid_;
+        for (std::uint32_t i = 0; i < n && tick != invalid_tick; ++i)
+        {
+            bids.push_back(LevelView{tick, bid_levels_[tick].total_volume()});
+            if (tick == 0)
+            {
+                break;
+            }
+            tick = next_bid(tick - 1);
+        }
+        tick = best_ask_;
+        for (std::uint32_t i = 0; i < n && tick != invalid_tick; ++i)
+        {
+            asks.push_back(LevelView{tick, ask_levels_[tick].total_volume()});
+            const std::uint32_t next = tick + 1;
+            if (next <= tick)
+            {
+                break;
+            }
+            tick = next_ask(next);
+        }
+    }
+
     BookConfig LimitOrderBook::checked_config(const BookConfig &config)
     {
         const std::size_t max_slots = std::numeric_limits<std::size_t>::max() / sizeof(OrderRef);
@@ -335,7 +464,7 @@ namespace raijin
         }
     }
 
-    bool LimitOrderBook::rest_order(const Order &order, bool is_buy) noexcept
+    bool LimitOrderBook::rest_order(const Order &order, bool is_buy)
     {
         OrderPool &pool = is_buy ? bid_pool_ : ask_pool_;
         PriceLevel &level = is_buy ? bid_levels_[order.price_tick] : ask_levels_[order.price_tick];
@@ -343,6 +472,7 @@ namespace raijin
 
         if (index == std::numeric_limits<PoolIndex>::max())
         {
+            note_capacity_reject();
             return false;
         }
 
@@ -362,6 +492,7 @@ namespace raijin
             if (!level.push(ref))
             {
                 pool.deallocate(index);
+                note_capacity_reject();
                 return false;
             }
         }

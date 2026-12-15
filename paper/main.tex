@@ -1,0 +1,310 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage[margin=1in]{geometry}
+
+\title{An action-conditioned JEPA world model\\for market making on an event-level limit order book}
+\author{Greeshma Surya}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We ask whether an action-conditioned joint-embedding predictive architecture (JEPA) trained on an event-level limit order book is a better state for a market-making agent than the raw book features, a reconstruction autoencoder, and an Avellaneda--Stoikov quoter.
+The book is the Raijin C++ matcher.
+Order flow is a six-type exponential Hawkes process fitted to the public LOBSTER AAPL sample of 21 June 2012, with cancels bound to resting orders and fills taken from the matcher.
+The confirmatory list is HYPOTHESES.md, committed before this run.
+H1 asks whether a non-overlapping action-conditioned JEPA latent predicts fills, queue position, and the mid move better than raw features and a reconstruction autoencoder, using standardized probes trained to convergence.
+H2 asks whether latent PPO and a one-step planner, after a long PPO run, beat raw-feature PPO and a retuned Avellaneda--Stoikov policy.
+H3 asks whether those advantages are larger under a state-dependent Hawkes flow than under Poisson flow.
+Intervals and verdicts are generated from the run.
+\end{abstract}
+
+\section{Introduction}
+Market making is a control problem on a limit order book: post bids and asks, earn the spread when both sides fill, and avoid inventory when the price runs away.
+Gasperov and Kostanjcar train a deep controller on a Hawkes order-flow model and report gains over linear inventory benchmarks \cite{gasperov2022}.
+El Karmi builds a deterministic C++ book driven by a Hawkes flow \cite{elkarmi2025}.
+The question here is narrower than a claim of priority: on one event-level book, does an action-conditioned latent predict the agent's own fills and queue position better than the raw features, and does a policy that reads it beat a trained PPO and a retuned Avellaneda--Stoikov rule.
+
+\section{Related work}
+Avellaneda and Stoikov reduce market making to a reservation price and a spread that grows with inventory and volatility \cite{avellaneda2008}.
+Spooner et al. train a tile-coded SARSA agent in a limit-order-book simulator and compare it with simple quoting rules \cite{spooner2018}.
+Gasperov and Kostanjcar train SAC on a reduced Hawkes book and compare it with symmetric and linear-inventory quoters \cite{gasperov2022}.
+Their step budget is on the order of \(10^6\). The PPO agents in this paper are the same width, not that algorithm and not that budget; the comparison is the information set (inventory, spread, order-flow imbalance) under the budget in the generated configuration block.
+El Karmi couples a deterministic C++ book to a marked Hawkes flow \cite{elkarmi2025}. That is close to the simulator here. This paper adds the agent's own orders to the same matcher and asks a representation question El Karmi does not ask.
+
+Queue-reactive intensities, in which arrivals depend on displayed size, are the standard way to put the book into the point process \cite{huang2015}.
+State-dependent Hawkes processes do the same with a marked kernel \cite{morariu2018}.
+Hawkes processes as models of order flow are surveyed by Bacry, Mastromatteo, and Muzy \cite{bacry2015}, following Hawkes \cite{hawkes1971}.
+Simulation of the exponential case uses Ogata's thinning \cite{ogata1981}.
+
+ABIDES is an agent-based exchange with pairwise latency \cite{byrd2019}. ABIDES-Gym wraps that simulator for Gym agents \cite{amrouni2021}.
+mbt\_gym provides vectorized market-making environments with model-based arrivals \cite{jerome2022}.
+JAX-LOB runs many books on a GPU for reinforcement learning \cite{frey2023}.
+Those systems are built for throughput or for multi-agent exchange mechanics. This one is a single CPU book with an explicit latent model of the agent's fills.
+
+I-JEPA predicts a latent target rather than pixels \cite{assran2023}. VICReg penalizes collapse of that latent \cite{bardes2021}.
+PPO is the policy-gradient method used for the agents \cite{schulman2017}.
+Stock-JEPA learns latent revisions of equity returns around a financial prior \cite{luo2026}.
+Market-conditioned JEPA conditions a per-asset latent on other assets' future embeddings \cite{wang2026}.
+Both of those are bar-level return models. Neither predicts an agent's own fills or queue position on an event-level book. That is the comparison this experiment is able to run, and the results section states whether it succeeds.
+
+The historical plan for this codebase, in commit \texttt{156940cae101b48aead9350951c4d79e69bf3c1c}, asked for a regime/micro split, an orthogonality penalty, and a contrastive loss at liquidity cliffs.
+Those three pieces are in the model and have ablation rows. A held-out opponent family is reported the same way.
+
+\section{Problem}
+\subsection{Book and fills}
+The matching engine is price-time priority on integer ticks.
+A limit order rests if it does not cross.
+A marketable order consumes the touch.
+Cancels name a live order identifier.
+If a price level's queue or the order pool cannot take another order, the engine counts a capacity reject and, in the research configuration, raises.
+Silent drops are a failed run, not a data point.
+The agent's quotes are ordinary limit orders of size one.
+A fill is an execution receipt whose maker or taker identifier is the agent's.
+Cash is updated at the trade price.
+Inventory is marked to the mid of the book with the agent's own size removed, so a quote posted far from the exogenous touch does not set the mark.
+
+\subsection{Decision process}
+A step replaces both quotes, then advances the flow by a fixed number of events.
+The action on each side is to pull the quote or to rest 0, 1, 2, 4, or 8 ticks behind the touch.
+An action that would lock or cross the spread is ignored.
+If inventory reaches $\pm 5$ units, the side that would increase it is pulled.
+With latency $L>0$, the new quotes are posted only after $L$ further events.
+The reward on a step of clock length $\Delta t$ is
+\[
+R = \Delta W - \phi |q| \Delta t, \qquad W = X + q\, m,
+\]
+where $X$ is cash, $q$ is inventory, $m$ is the exogenous mid in ticks, and $\phi = 0.1$.
+Base fees are zero. A sensitivity run charges half a tick per fill.
+The episode length, seeds, and network sizes are frozen in \texttt{research/config.py} before evaluation.
+
+\subsection{What this MDP leaves out}
+There is no latency distribution beyond a constant event delay, no hidden liquidity, and no strategic response of the Hawkes intensities to the agent's quotes.
+On the historical tape the agent is not inserted into the book at all.
+Replay fills are a back-of-queue counterfactual: executions consume displayed size from the front, and cancels remove a proportional share of the size that was ahead.
+That replay cannot represent market impact, queue priority the agent would have taken from later arrivals, or a price path that would have been different had the agent been present.
+
+\section{Data and calibration}
+The tape is the LOBSTER level-10 reconstruction of AAPL on 21 June 2012, the public sample that starts at 09:30 and ends at 16:00.
+We use the copy published as the Hugging Face dataset \texttt{totalorganfailure/lobster-data}.
+Messages are mapped to six types: limit bid, limit ask, cancel bid, cancel ask, market buy, market sell.
+An execution of a resting buy is a market sell, and the reverse.
+The fit window is 09:30--10:30, the burn-in for the test compensator is 10:30--11:00, and the likelihood and stylized-fact test is 11:00--11:30.
+Agent replay uses 11:30--12:00.
+A short 15:00--15:15 slice is an out-of-time check.
+Nothing in the test, replay, or 15:00 slice is used to choose Hawkes parameters, mark distributions, Avellaneda--Stoikov coefficients, or model weights.
+
+The intensity is the multivariate exponential Hawkes kernel
+\[
+\lambda_i(t) = \mu_i + \sum_j \int_0^{t-} \alpha_{ij} e^{-\beta (t-s)}\, dN_j(s),
+\]
+with one decay $\beta$ shared across pairs.
+Events closer than one millisecond are collapsed before the fit, because those gaps are split prints rather than a liquidity process.
+The likelihood is maximized by L-BFGS-B from several random starts. The decay slice of that likelihood is reported with the optimizer flag.
+Between events the intensity is multiplied by a queue and spread factor estimated on the fit window: cancels speed up when the same-side touch is long, limits speed up when it is short and the spread is wide, and market orders speed up when the opposite touch is short.
+The Poisson comparison keeps that factor and sets the excitation to zero.
+Goodness of fit is the Ogata compensator on the collapsed test window \cite{ogata1981}. The same parameters are also scored on the raw timestamps.
+Marks (distance to the touch, and size) are the empirical training distribution.
+Simulated markets are immediate-or-cancel at the exogenous touch, so they do not walk through empty ticks onto a far quote.
+If a side is empty, or the spread exceeds 30 ticks, the simulator posts a small exogenous order to restore a two-sided book.
+Both repair rates are reported. They are a model defect when they are large, not a free parameter we tune to help the agent.
+
+\section{Methods}
+\subsection{Baselines}
+Hold posts nothing.
+Fixed spread posts one tick behind both touches.
+Join posts at both touches. This is the symmetric benchmark in \cite{gasperov2022}.
+Avellaneda--Stoikov quotes use the usual reservation shift and half-spread
+\[
+r - m = -q \gamma \sigma^2 \tau, \qquad
+\delta/2 = \tfrac12 \gamma \sigma^2 \tau + \gamma^{-1}\log(1+\gamma/k),
+\]
+with $\sigma^2$ the causal variance rate of the mid and $\tau$ the remaining episode time \cite{avellaneda2008}.
+The pair $(\gamma, k)$ is chosen on training episodes only, separately for each flow. The grid includes $\gamma = 10^{-3}$. Mid-price changes that enter $\sigma$ are clipped at five ticks.
+A linear inventory skew, the shape of the LIN family in \cite{gasperov2022}, is tuned the same way on the Hawkes flow.
+The Gasperov controller itself was SAC on a reduced eight-event book for $10^6$ steps.
+We do not reproduce that run.
+The comparison point is PPO with their information set (inventory, spread, and a buy-minus-sell flow imbalance) and a width of 64, trained under our budget on our book.
+The differences are the algorithm, the discrete grid, the book, and the step count.
+
+\subsection{Model-free PPO}
+PPO uses a two-layer width-64 network, a clip of 0.2, and an entropy bonus of 0.01 \cite{schulman2017}.
+The environment-step budget, seed count, and episode count are the generated budget block, not numbers typed into this sentence.
+Actions may improve the touch by one or two ticks, so a quote can sit inside a wide spread.
+An unchanged quote is left in the queue.
+Evaluation is greedy, on a shared list of episode seeds, and the paired unit is the per-seed mean.
+
+\subsection{Action-conditioned JEPA}
+The context is a window of observations. The target is a later window of the same length that starts after the context ends, so the two windows do not overlap \cite{assran2023}.
+The target encoder is an exponential moving average of the online encoder.
+A regime head reads slow features (spread, imbalance, volatility, inventory) and a micro head reads the window. Their cross-covariance is penalized.
+A liquidity cliff, a spread move of at least five ticks inside the prediction span, adds a hinge that pushes cliff latents away from ordinary ones.
+The predictor reads the concatenated latent and an embedding of the discrete action.
+VICReg's variance and covariance terms penalize collapse \cite{bardes2021}.
+Probes are a standardized L-BFGS logistic regression for fills and a standardized ridge regression for queue position and the mid move, the same solver for every representation.
+Probe episodes are disjoint from the policy seeds.
+Ablation rows turn off the split, the orthogonality penalty, the cliff hinge, the action input, or the VICReg penalty, and repeat the probe at two other non-overlapping leads.
+A held-out opponent that quotes behind the touch, while training saw an opponent at the touch, is a separate row.
+
+Two policies use the model.
+Latent PPO reads the context embedding and does not use the predictor.
+The planner scores every action by a linear probe of one-step reward on the predicted latent and takes the argmax.
+If the scores do not move with the action, it joins the touch.
+H2 treats these as separate claims.
+A gain for latent PPO is a claim about the encoder.
+A gain for the planner is a claim about the action-conditioned predictor.
+
+\subsection{Statistics}
+The primary unit is the training seed for learned policies and the same held-out market seeds for scripted policies.
+Uncertainty is a 95 percent Student interval for means and a 2{,}000-draw bootstrap interval for paired differences.
+The bootstrap p-value is the tail of the recentered paired differences.
+We also report a paired $t$ test and a Welch test.
+The twelve tests in HYPOTHESES.md are one Holm family. The primary p-value is a paired t-test. Effect sizes are paired Cohen \(d_z\).
+A result is supported only when the estimate has the predicted sign and the Holm-adjusted p-value is below 0.05.
+A result with the predicted sign and an unadjusted p-value below 0.05 that does not survive Holm is suggestive.
+Sensitivity runs (fees, latency, rescaled excitation, doubled market intensity, and a Hawkes policy dropped onto Poisson flow) use one episode per seed and are not in the confirmatory families.
+
+\section{Experiments}
+The run is one command, \texttt{python -m research.reproduce}, on CPU.
+Seeds, widths, and step counts are the constants in \texttt{research/config.py}.
+Figures are written by that command.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.48\textwidth]{figures/qq.png}
+\includegraphics[width=0.48\textwidth]{figures/acf_counts.png}
+\caption{Left: time-rescaling QQ plot on the 11:00--11:30 test window. Right: autocorrelation of one-second event counts, tape against the simulator.}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.48\textwidth]{figures/signature.png}
+\includegraphics[width=0.48\textwidth]{figures/acf_vol.png}
+\caption{Signature plot and absolute-return autocorrelation, tape against the simulator.}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.7\textwidth]{figures/pnl_hawkes.png}
+\caption{Terminal wealth on the Hawkes flow. Bars are means across the five paired seeds. Whiskers are 95 percent Student intervals.}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.48\textwidth]{figures/probe_fill.png}
+\includegraphics[width=0.48\textwidth]{figures/learning_curves.png}
+\caption{Left: mean fill AUC of standardized probes on non-overlapping future windows. Right: mean training reward of raw PPO and JEPA PPO across seeds.}
+\end{figure}
+
+\subsection{Calibration and stylized facts}
+\input{generated/claims.tex}
+
+\subsection{Policies}
+\input{generated/tables.tex}
+
+The Hawkes table is the confirmatory market.
+The Poisson table retrains PPO and the JEPA and retunes Avellaneda--Stoikov.
+Hold should sit at zero wealth.
+A far quote, 1{,}000 ticks behind the touch, is a regression test rather than a table row: it must not trade and must not earn the inventory penalty.
+
+\section{Limitations}
+The Hawkes kernel is not state dependent \cite{morariu2018}.
+Intensities do not fall when a side is empty, and they do not depend on the spread.
+We patch that with exogenous repairs and we count the patches.
+Simulated markets do not sweep.
+The learned policies see a few hundred gradient steps, not the $10^6$ steps in \cite{gasperov2022}, so a loss to Avellaneda--Stoikov is not evidence that PPO cannot work on this book.
+Five seeds make the Holm correction harsh.
+A non-rejection is an unresolved difference, not a proof of equality.
+Replay is one day and one path.
+It does not identify a strategy that would survive impact or queue competition.
+The JEPA does not split regime from microstructure, does not enforce orthogonality, and does not use a contrastive loss at liquidity cliffs.
+Those were part of the original plan and are not claims of this paper.
+
+\section{Conclusion}
+The conclusion is the verdict list in the generated results section.
+A supported hypothesis is one that survived the Holm-adjusted paired t-test in HYPOTHESES.md.
+A suggestive or unsupported hypothesis stays in that category.
+The engineering result that does not depend on those tests is the closed loop itself: Raijin matches the flow, capacity failures are loud, and a quote that cannot be reached does not earn a reward.
+
+\begin{thebibliography}{99}
+\bibitem{gasperov2022} B.~Gasperov and Z.~Kostanjcar.
+Deep reinforcement learning for market making under a Hawkes process-based limit order book model.
+\textit{IEEE Control Systems Letters}, 6:2485--2490, 2022.
+arXiv:2207.09951. DOI 10.1109/LCSYS.2022.3166446.
+
+\bibitem{elkarmi2025} S.~El~Karmi.
+A deterministic limit order book simulator with Hawkes-driven order flow.
+arXiv:2510.08085, 2025.
+
+\bibitem{avellaneda2008} M.~Avellaneda and S.~Stoikov.
+High-frequency trading in a limit order book.
+\textit{Quantitative Finance}, 8(3):217--224, 2008.
+DOI 10.1080/14697680701381228.
+
+\bibitem{bardes2021} A.~Bardes, J.~Ponce, and Y.~LeCun.
+VICReg: Variance-invariance-covariance regularization for self-supervised learning.
+arXiv:2105.04906, 2021.
+
+\bibitem{assran2023} M.~Assran et al.
+Self-supervised learning from images with a joint-embedding predictive architecture.
+arXiv:2301.08243, 2023.
+
+\bibitem{schulman2017} J.~Schulman, F.~Wolski, P.~Dhariwal, A.~Radford, and O.~Klimov.
+Proximal policy optimization algorithms.
+arXiv:1707.06347, 2017.
+
+\bibitem{hawkes1971} A.~G.~Hawkes.
+Spectra of some self-exciting and mutually exciting point processes.
+\textit{Biometrika}, 58(1):83--90, 1971.
+DOI 10.1093/biomet/58.1.83.
+
+\bibitem{ogata1981} Y.~Ogata.
+On Lewis' simulation method for point processes.
+\textit{IEEE Transactions on Information Theory}, 27(1):23--31, 1981.
+DOI 10.1109/TIT.1981.1056305.
+
+\bibitem{bacry2015} E.~Bacry, I.~Mastromatteo, and J.-F.~Muzy.
+Hawkes processes in finance.
+arXiv:1502.04592, 2015.
+
+\bibitem{spooner2018} T.~Spooner, J.~Fearnley, R.~Savani, and A.~Koukorinis.
+Market making via reinforcement learning.
+arXiv:1804.04216, 2018.
+
+\bibitem{huang2015} W.~Huang, C.-A.~Lehalle, and M.~Rosenbaum.
+Simulating and analyzing order book data: the queue-reactive model.
+arXiv:1312.0563, 2015.
+
+\bibitem{morariu2018} M.~Morariu-Patrichi and M.~S.~Pakkanen.
+State-dependent Hawkes processes and their application to limit order book modelling.
+arXiv:1809.08060, 2018.
+
+\bibitem{jerome2022} J.~Jerome, L.~Sanchez-Betancourt, R.~Savani, and M.~Herdegen.
+Model-based gym environments for limit order book trading.
+arXiv:2209.07823, 2022.
+
+\bibitem{frey2023} S.~Frey, K.~Li, P.~Nagy, S.~Sapora, C.~Lu, S.~Zohren, J.~Foerster, and A.~Calinescu.
+JAX-LOB: A GPU-accelerated limit order book simulator to unlock large scale reinforcement learning for trading.
+arXiv:2308.13289, 2023.
+
+\bibitem{byrd2019} D.~Byrd, M.~Hybinette, and T.~H.~Balch.
+ABIDES: towards high-fidelity market simulation for AI research.
+arXiv:1904.12066, 2019.
+
+\bibitem{amrouni2021} S.~Amrouni, A.~Moulin, J.~Vann, S.~Vyetrenko, T.~Balch, and M.~Veloso.
+ABIDES-Gym: gym environments for multi-agent discrete event simulation and application to financial markets.
+arXiv:2110.14771, 2021.
+
+\bibitem{luo2026} Y.~Luo, J.~Yi, J.~Zhang, and S.~Sun.
+STOCK-JEPA: prior-anchored latent revision representation learning in equity markets.
+arXiv:2610.07006, 2026.
+
+\bibitem{wang2026} Y.~Wang, F.~Liu, M.~Li, H.~Luo, L.~Li, and Q.~Liu.
+Market-conditioned JEPA: learning from unpredictable market shocks.
+arXiv:2611.13572, 2026.
+\end{thebibliography}
+
+\end{document}
