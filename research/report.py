@@ -45,15 +45,15 @@ def write_outputs(results, root):
 
 def _figures(results, fig):
     cal = results["calibration"]
-    plt.figure(figsize=(5, 4))
-    plt.plot(cal["qq_exponential"], cal["qq_increments"], "o", ms=3)
-    lim = max(max(cal["qq_exponential"]), max(cal["qq_increments"]))
-    plt.plot([0, lim], [0, lim], color="black", lw=1)
-    plt.xlabel("Exponential quantile")
-    plt.ylabel("Compensator increment")
-    plt.tight_layout()
-    plt.savefig(fig / "qq.png", dpi=120)
-    plt.close()
+    surface = cal.get("beta_surface") or []
+    if surface:
+        plt.figure(figsize=(5, 4))
+        plt.plot([row["beta"] for row in surface], [row["nll"] for row in surface], "o-")
+        plt.xlabel("Decay beta (per second)")
+        plt.ylabel("Negative log-likelihood")
+        plt.tight_layout()
+        plt.savefig(fig / "qq.png", dpi=120)
+        plt.close()
 
     sty = results["stylized"]
     plt.figure(figsize=(5, 4))
@@ -103,6 +103,30 @@ def _figures(results, fig):
     plt.savefig(fig / "pnl_hawkes.png", dpi=120)
     plt.close()
 
+    curves = results.get("curves") or {}
+    if curves.get("raw") and curves.get("jepa"):
+        plt.figure(figsize=(6, 4))
+        for key, label in (("raw", "raw PPO"), ("jepa", "JEPA PPO")):
+            arr = np.asarray(curves[key], dtype=float)
+            plt.plot(arr.mean(axis=0), label=label)
+        plt.xlabel("PPO update")
+        plt.ylabel("Mean step reward in the rollout")
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(fig / "learning_curves.png", dpi=120)
+        plt.close()
+
+    means = results.get("probe_means") or {}
+    if means.get("raw"):
+        labels = list(means.keys())
+        vals = [float(np.mean(means[name]["fill"])) for name in labels]
+        plt.figure(figsize=(5, 4))
+        plt.bar(labels, vals)
+        plt.ylabel("Fill AUC, mean over probe episodes")
+        plt.tight_layout()
+        plt.savefig(fig / "probe_fill.png", dpi=120)
+        plt.close()
+
     if results.get("probes_hawkes"):
         probe = results["probes_hawkes"][0]
         labels, vals = [], []
@@ -136,9 +160,11 @@ def _claims(results):
             lines.append(
                 f"{item['name']}: difference {_tex(item['diff'])} "
                 f"[{_tex(item['lo'])}, {_tex(item['hi'])}], "
-                f"bootstrap p={_tex(item['p_bootstrap'])}, paired t p={_tex(item['p_paired_t'])}, "
-                f"Welch p={_tex(item['p_welch'])}, Holm p={_tex(item['p_holm'])}, "
+                f"paired t p={_tex(item.get('p_t', item.get('p_paired_t')))}, "
+                f"Holm p={_tex(item['p_holm'])}, Cohen dz={_tex(item.get('cohen_dz'))}, "
                 f"verdict {item['verdict']}."
+                + (" The estimate is opposite the hypothesis and the unadjusted paired t-test is significant."
+                   if item.get("diff") is not None and item["diff"] < 0 and item.get("p_t", 1) < 0.05 else "")
             )
         lines.append("")
     return "\n".join(lines) + "\n"
@@ -174,13 +200,11 @@ def _markdown(results):
         "",
         "## What failed",
         "",
-        f"- Time-rescaling KS on the test window rejects the fitted kernel: statistic {_fmt(ks['ks'])}, p={_fmt(ks['p'])}, mean compensator increment {_fmt(ks['mean'])} (target 1).",
-        "- H1 does not hold for queue position. The JEPA predictive latent has lower ahead-volume R^2 than raw features.",
-        "- H2 is not supported. Latent PPO does not beat raw PPO or Avellaneda-Stoikov. The planner's edge over raw PPO misses the Holm cutoff.",
-        "- H3 is not supported for latent PPO. The planner's Hawkes-minus-Poisson advantage is only suggestive.",
-        f"- Message replay matches the LOBSTER touch on {results.get('replay', {}).get('touch_matches')} of {results.get('replay', {}).get('touch_checks')} checks, so replay wealth is not a faithful sim-to-real result.",
+        f"- Time-rescaling KS on the collapsed test window: statistic {_fmt(ks['ks'])}, p={_fmt(ks['p'])}, mean compensator increment {_fmt(ks['mean'])} (target 1).",
+        f"- Raw-timestamp KS, same parameters: statistic {_fmt(cal.get('ks_test_raw_timestamps', {}).get('ks'))}, p={_fmt(cal.get('ks_test_raw_timestamps', {}).get('p'))}.",
+        "- Verdicts for H1, H2, and H3 are the Holm-adjusted paired t-tests in the next section. They are not restated here.",
         "",
-        "## Pre-registered tests",
+        "## Confirmatory tests",
         "",
     ]
     for family, tests in results["families"].items():
@@ -189,9 +213,9 @@ def _markdown(results):
         for item in tests:
             lines.append(
                 f"- `{item['name']}`: diff {_fmt(item['diff'])} "
-                f"(95% bootstrap CI {_fmt(item['lo'])} to {_fmt(item['hi'])}), "
-                f"bootstrap p={_fmt(item['p_bootstrap'])}, paired t p={_fmt(item['p_paired_t'])}, "
-                f"Welch p={_fmt(item['p_welch'])}, Holm p={_fmt(item['p_holm'])}, "
+                f"(95% CI {_fmt(item['lo'])} to {_fmt(item['hi'])}), "
+                f"paired t p={_fmt(item.get('p_t', item.get('p_paired_t')))}, "
+                f"Holm p={_fmt(item['p_holm'])}, "
                 f"Cohen dz={_fmt(item.get('cohen_dz'))}. Verdict: **{item['verdict']}**."
             )
         lines.append("")

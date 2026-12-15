@@ -74,6 +74,7 @@ def train_ppo(make_env, seed, encode=None, obs_dim=None):
     episode_return = 0.0
     for _update in range(C.PPO_UPDATES):
         feats, actions, logps, rewards, values, dones = [], [], [], [], [], []
+        update_reward = 0.0
         for _t in range(C.PPO_ROLLOUT):
             feature = encode(window).astype(np.float32)
             tensor = torch.from_numpy(feature).unsqueeze(0)
@@ -89,10 +90,10 @@ def train_ppo(make_env, seed, encode=None, obs_dim=None):
             values.append(float(value.item()))
             dones.append(done)
             episode_return += reward
+            update_reward += reward
             window = np.roll(window, -1, axis=0)
             window[-1] = obs
             if done:
-                curve.append(episode_return)
                 episode_return = 0.0
                 obs, _info = env.reset()
                 window = np.repeat(obs[None, :], C.JEPA_WINDOW, axis=0)
@@ -135,5 +136,6 @@ def train_ppo(make_env, seed, encode=None, obs_dim=None):
                 loss.backward()
                 nn.utils.clip_grad_norm_(net.parameters(), 0.5)
                 opt.step()
+        curve.append(update_reward / max(C.PPO_ROLLOUT, 1))
     net.eval()
     return FeatureAgent(net, encode), {"curve": [float(x) for x in curve], "obs_dim": obs_dim}

@@ -11,7 +11,7 @@ The loop that actually runs:
 - PyTorch PPO, a reconstruction autoencoder, and an action-conditioned JEPA (context encoder, EMA target, action-conditioned predictor, VICReg penalty). Policies are latent-state PPO and a one-step planner in the predicted latent.
 - Calibration uses the public LOBSTER AAPL level-10 sample for 21 June 2012 (09:30-10:30 fit, later windows held out).
 
-`RESULTS.md` and `paper/` are filled by the reproduce command. If a number is not in those files, it was not measured.
+`RESULTS.md` and `paper/` are filled by the reproduce command. If a number is not in those files, it was not measured. A clean clone downloads the AAPL sample from the public Hugging Face dataset `totalorganfailure/lobster-data` the first time `python -m research.reproduce` runs. If the files are already under `data/lobster/`, nothing is downloaded.
 
 ## Build
 

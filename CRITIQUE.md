@@ -1,51 +1,47 @@
 # Critique log
 
-Each pass tries to break the claim that was just produced. Fixes that landed before the recorded run are marked as fixed. Findings that survive are left as limits on what RESULTS.md is allowed to say.
+This file answers the independent review of PR 45 and records what the rerun actually shows. Hypotheses were committed in `453a05b` before these results. The primary test is a paired t-test. Holm is applied once across all twelve confirmatory tests.
 
-## 1. Simulator and calibration
+## Response to the review
 
-Attack. A Hawkes feed that cancels fresh ids never trades, the mid never moves, and a full price level used to drop orders without a hard failure. A likelihood fit on the training window can look good while the test compensator is wrong. Empty-book markets can fill a quote that was posted 1,000 ticks away.
+### B1. Unconverged probes
 
-Fix, before the recorded run. Ogata's rejected proposals now advance the clock. The unit test checks that a one-dimensional exponential kernel reproduces its stationary rate within 20 percent and that the compensator increments average near 1. Cancels select a live id. Markets are immediate-or-cancel at the exogenous touch, so they do not walk across empty ticks. Strict capacity is on, and the stylized sims plus the Hawkes evaluation record zero capacity rejects. Empty sides and spreads wider than 30 ticks are repaired and counted.
+Fixed. Every representation now uses the same standardized solver: scikit-learn `LogisticRegression` with L-BFGS for fills, and `Ridge` for queue position and the mid move. A unit test checks that the logistic probe is deterministic on a fixed seed. On non-overlapping future windows the episode-mean fill AUCs are raw 0.527, autoencoder 0.527, JEPA context 0.537, JEPA predictor 0.535. The confirmatory differences are about +0.008 with paired t p-values 0.37 and 0.49. H1 on fills is not supported. The earlier +0.016 was an optimizer artifact, and the corrected test does not restore it. Queue-ahead and mid-move differences are also not supported. The mid-move comparison against the autoencoder goes the other way (difference -0.013, unadjusted p 0.003, Holm p 0.033).
 
-What the attack still shows. The test-window KS statistic is 0.276 with p at the underflow of the test, and the mean compensator increment is 0.933 rather than 1. Predictive likelihood beats Poisson by 2.31 nats per event, so the excitation is real, but the kernel is not a correct model of the tape. Spread-cap repairs fire on 1.3 percent of simulated events and empty-side replenishment on 2.5 percent. The intensity does not depend on the book. Those are limits, not footnotes that cancel the likelihood result.
+### B2. Ten evaluation episodes
 
-## 2. Environment
+Fixed. Each agent is scored on 240 shared episodes, twelve for each of 20 training seeds. The paired unit is the seed-level mean. Join is 19.1 [13.6, 24.6], fixed is 8.3 [6.0, 10.7], raw PPO is 35.5 [24.1, 46.9]. The old ranking that put fixed above join does not survive.
 
-Attack. The old reward paid a far quote because fills did not depend on distance. Marking to a mid that the agent's own far quote sets is the same hack in a real book. Using the whole-episode variance in Avellaneda-Stoikov would leak the future.
+### B3. Untrained PPO and a broken Avellaneda-Stoikov grid
 
-Fix. The regression test posts 1,000 ticks behind the touch: filled volume 0, reward 0. The same seed joining the touch fills 2 and has reward about -19.7, so trading is not free money. The mark strips the agent's size. Sigma is the trailing variance rate inside the episode. Inventory is capped at 5. Fees and latency are off in the main table and on only in the sensitivity block.
+Fixed in the design. PPO uses 600 updates of 160 steps, 96,000 environment steps, 100 times the previous budget. Learning curves are saved. The action set includes improving the touch by one or two ticks. An unchanged quote stays in the queue. Avellaneda-Stoikov is retuned on 20 training episodes over gamma in {0.001, 0.003, 0.01, 0.03, 0.1} and k in {1.0, 1.5, 4.0}, separately on each flow. On the Hawkes flow the chosen cell is gamma 0.01, k 1.5. Gamma 0.001 is in the grid and is not the winner. Mid changes that enter sigma are clipped at five ticks.
 
-What remains. The spread cap and the touch-only market order are part of the environment the agent trains in. A policy can exploit the repair orders. We did not prove that it does not.
+After that training, raw PPO (35.5), the autoencoder PPO (38.8), the three-feature PPO (38.9), and the JEPA PPO (41.3) all beat join (19.1) and Avellaneda-Stoikov (6.2). JEPA PPO minus Avellaneda-Stoikov is +35.1, Holm p 1.4e-5, Cohen dz 1.56. That comparison is supported. JEPA PPO minus raw PPO is +5.8, p 0.33, not supported. The planner is worse than raw PPO by 31.1 ticks, unadjusted p 2e-5, Holm p 2e-4. The hypothesis asked whether the planner is better, so the verdict is not supported, and the estimate is a significant loss.
 
-## 3. Baselines
+### B4. Bootstrap p-values and split Holm families
 
-Attack. An untuned Avellaneda-Stoikov loss is an unfair win. A linear rule that copies join double-counts a baseline. The Gasperov and Kostanjcar controller was SAC for a million steps on a different book. Calling a small PPO "their method" would be false.
+Fixed. The primary p-value is the paired t-test. Holm covers the twelve tests in HYPOTHESES.md as one family. Effect sizes are paired Cohen dz. The word "pre-registered" is not used. The list was committed before this run.
 
-What we did. The Hawkes grid is gamma in {0.05, 0.2} and k in {1.5, 4.0}, scored on train seeds 0 and 1 only. All four cells have positive train wealth (34 to 43.5). The chosen cell is (0.05, 1.5). Join's train wealth on that same protocol is 47.5, so the grid is not a collapsed negative region, and it still loses to join on the training seeds. We did not retune after seeing the test table, where fixed spread (17.9) beats Avellaneda-Stoikov (1.45). The linear grid selects base 0 and kappa 0, which is join. The table shows both rows because that is the tuned outcome, not because two different policies tied by accident. The three-feature PPO is an approximation of the 2022 information set under our budget. It is not their SAC run and it is not in the confirmatory family.
+### B5. Hawkes fit
 
-## 4. JEPA
+Partly fixed, and the remainder is reported. Events closer than 1 ms are dropped before the likelihood. Five L-BFGS-B starts were run for 40 iterations. Every start stopped at the iteration limit, and the decay sits on the upper bound of 40 per second. The likelihood slice at beta 10, 20, and 40 is 42132, -7229, and -15651, so the surface still prefers the fastest decay the bound allows. Two of 36 excitation entries sit on the alpha bound. Collapsed-time KS is 0.082 (mean increment 1.027) and still rejects. Raw-timestamp KS is 0.417. Likelihood still beats Poisson, by 0.895 nats per collapsed event, down from 2.31 on the uncollapsed bursts. State-dependent multipliers estimated on the fit window are small: cancel power -0.04, limit power 0.06, market power 0, spread power 0.25. Empty-side replenishment is 2.9 percent of simulated events and spread-cap repairs are 1.3 percent. The book still repairs itself. The fit is not an interior, converged Hawkes model of this tape.
 
-Attack. A constant latent plus a probe can look fine if we only report a difference. An action-conditioned predictor that ignores the action, a collapsed covariance, or a probe fit on the test seeds would all fake H1. The queue target was supposed to be the point of the latent.
+### B6. Learnable structure
 
-What the probes show. Five encoder seeds, probe seeds 50-54, not the policy eval seeds. Fill base rate 0.12. Mean fill AUC: raw 0.53, autoencoder 0.53, predicted latent 0.55, context latent 0.63. The confirmatory comparison is the predicted latent, and it beats raw and the autoencoder on the pre-registered bootstrap Holm test (Holm p 0.026 and 0.040). The paired t p-values are 0.072 and 0.135, so the fill result does not survive the t test. Absolute AUC gains are about one to two points. The context latent, which was not pre-registered, is the one with a 0.10 AUC gap. The predictor does not improve fill prediction over the encoder. Ahead-volume R^2 is 0.19 for raw features and 0.17 for the predicted latent. The difference is negative and the interval excludes zero. H1 fails for queue position. Mid-move R^2 is 0.006 for the predicted latent and negative for raw features. The difference is tightly estimated and practically null.
+The intensity is now multiplied by those queue and spread factors, and quotes can rest inside the spread and keep their queue place. The probe results say this was not enough for the latent to beat raw features. The policy results say a trained PPO can beat the scripted rules, and that giving it the JEPA latent does not produce a reliable further gain.
 
-Collapse. The five main latents have effective rank about 11 to 13 out of 16 and minimum standard deviation above 1. The no-VICReg ablation falls to effective rank 3.9. The penalty is doing something. It does not create a queue-position signal that raw features lack.
+### B7. Overlapping JEPA windows
 
-## 5. Policies and the flow ablation
+Fixed. The target window has the same length as the context and starts after the context ends. The primary lead is 8 steps. Leads of 0 and 16, also non-overlapping, are ablation rows. Fill AUC is 0.549 at lead 0, 0.535 at the primary lead, and 0.520 at lead 16. Prediction gets weakly harder as the gap grows, and none of these AUCs is far from one half.
 
-Attack. Five seeds, a few hundred PPO updates, and a myopic planner can be declared winners by picking the seed or the metric. Wealth and the penalized return can rank methods differently. Hold at zero is a sanity check that must stay in the table.
+### B8. Related work
 
-What the table says. Every training seed is in the mean. Hold is exactly zero. Raw PPO on Hawkes has mean wealth -26.5. Latent PPO is -9.0. The difference of 17.5 has a bootstrap interval from -13 to 42 (Holm p 0.58). Avellaneda-Stoikov is 1.45. Latent PPO does not beat it. The planner's mean wealth is 11.2, which is 37.6 above raw PPO with a bootstrap interval from 7 to 68, Holm p 0.062. That is suggestive under the pre-registered cutoff of 0.05, not a supported win. The planner does not beat Avellaneda-Stoikov (difference 9.7, interval crosses zero). Under Poisson, raw PPO (18.0) beats latent PPO (8.5). The Hawkes-minus-Poisson advantage gap for latent PPO is 27 with an interval that crosses zero. The same gap for the planner is 42 with Holm p 0.058, again suggestive. H2 and H3 are not established.
+A related-work section is in `paper/main.tex`. It cites Avellaneda-Stoikov, Spooner et al., Gasperov and Kostanjcar, El Karmi, the queue-reactive model, state-dependent Hawkes, Bacry et al., Hawkes, Ogata, ABIDES, ABIDES-Gym, mbt_gym, JAX-LOB, I-JEPA, VICReg, PPO, Stock-JEPA, and Market-Conditioned JEPA. Those identifiers were checked against the arXiv API or Crossref before they were written down. The novelty sentence is now the question the experiment can answer, not a claim that nobody else has asked it.
 
-Fixed spread is the best simple Hawkes rule in the main table (17.9) and its interval is above zero. That is a scripted result, not a learned one. The Gasperov-feature PPO mean is 14.4 with an interval above zero. It was not a confirmatory comparison. Sensitivity runs use one episode per seed and are exploratory.
+### Minor points
 
-## 6. Replay
+The reproduce command downloads the AAPL sample when `data/lobster/` is empty. It tries both Hugging Face directory layouts. Ablations are one training seed and 20 probe episodes, and they are outside the Holm family. Replay was not rerun; the previous 1331/3997 touch match still stands, and it is not used as evidence. The linear rule again selects zero skew, so it matches join, and both rows are shown because that is what the grid chose. The `seconds` field in `results.json` is 247 because this process reloaded the 120 PPO checkpoints. The training pass that wrote those checkpoints took about 80 minutes on 4 cores.
 
-Attack. If the reconstructed touch is wrong, a replay PnL is a number about a different book. Fractional fills from proportional cancels are not share lots. One path has no interval.
+## What the evidence implies
 
-Measurement. Across the build, 1,331 of 3,997 touch checks match the LOBSTER file (about 33 percent). A separate check on the first 6,000 messages of the open matched 173 of 201 (about 86 percent), and the book then drifts because a level-10 message file is not a complete order-id history. Capacity rejects on the replay book are zero. Replay wealth is reported and is not used as evidence for any hypothesis. There is no market impact in the accounting. The 15:00-15:15 path is the same kind of object.
-
-## 7. Reviewer 2
-
-The confirmatory claims that survive are narrow. The Hawkes likelihood beats Poisson on a later half hour, and the time-rescaling test still rejects the kernel. The action-conditioned latent beats raw features and an autoencoder by a small fill-AUC margin on a bootstrap test that the paired t test does not reproduce, and it loses on queue position, which was the stated target. No learned policy beats Avellaneda-Stoikov or fixed spread at the pre-registered bar. The planner's edge over raw PPO is one Holm step short of the cutoff, on five seeds, after a few hundred PPO updates, inside a simulator that repairs its own spread. The historical book does not stay aligned with the tape. A reader who wants a trading result or a resolution of H2 will not find one. The paper should not be rewritten so that the context-latent AUC, the fixed-spread wealth, or the replay path becomes the headline after the fact.
+A long PPO run on this book beats join and Avellaneda-Stoikov. A 16-dimensional JEPA latent does not beat raw features on fills, queue position, or the mid move once the probe is converged and the target window does not overlap the context. Latent PPO is statistically tied with raw PPO (point estimate +5.8 ticks, p 0.33). The action-conditioned planner, which is the piece that actually uses the predictor, is reliably worse than raw PPO. Turning the regime split, the orthogonality penalty, the cliff hinge, or the action input off does not move fill AUC by more than about one point. Removing VICReg drops the effective rank from about 9.4 to 3.7 without improving the probe. The state-dependent factors estimated from this one morning are weak, the decay estimate is on the boundary, and the time-rescaling test still rejects. There is not, in this sample and this model, a latent of the book's future that a linear probe or a planner can use better than the features the PPO already sees.

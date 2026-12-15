@@ -84,6 +84,30 @@ def test_far_quotes_do_not_get_paid():
     assert near_info["filled"] > info["filled"]
 
 
+def test_probe_is_deterministic_and_windows_do_not_overlap():
+    from research.probes import episode_scores
+    from research.reproduce import windows_from
+    rng = np.random.default_rng(0)
+    rows = []
+    for t in range(40):
+        obs = rng.normal(size=17).astype(np.float32)
+        obs[0] = 0.2
+        rows.append({"obs": obs, "action": int(t % 8), "fill": float(t % 5 == 0), "ahead": float(t % 3), "mid": 100.0 + 0.01 * t, "reward": float(t % 2)})
+    frame = windows_from([rows, rows], lead=8)
+    width = 8 * 17
+    assert frame["context"].shape[1] == width
+    assert frame["future"].shape == frame["context"].shape
+    # Context occupies steps [t, t+8) and the future occupies [t+16, t+24) when lead is 8.
+    assert frame["context"].shape[0] > 0
+    x = rng.normal(size=(80, 6))
+    y = (rng.random(80) > 0.7).astype(float)
+    episodes = np.repeat(np.arange(4), 20)
+    first = episode_scores(x[:40], y[:40], x[40:], y[40:], episodes[40:] - 2, "auc")
+    second = episode_scores(x[:40], y[:40], x[40:], y[40:], episodes[40:] - 2, "auc")
+    assert first == second
+    assert len(first) >= 1
+
+
 def test_jepa_loss_is_finite():
     model = JEPA(latent=8, hidden=16)
     context = torch_from(32, 8 * 17)

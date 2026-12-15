@@ -92,57 +92,124 @@ def _penalized(mu, alpha, beta, times, types, horizon):
     return value + penalty
 
 
-def fit_hawkes(times, types, horizon, d=N_TYPES):
-    """Two-stage MLE: diagonal exponential kernel, then a full alpha matrix."""
+def _unpack(x, d):
+    mu = x[:d]
+    alpha = x[d:d + d * d].reshape(d, d)
+    beta = np.full((d, d), x[-1])
+    return mu, alpha, beta
+
+
+def fit_hawkes(times, types, horizon, d=N_TYPES, restarts=None, seed=0):
+    """Full-matrix exponential MLE from several starts, then a beta slice."""
+    from research import config as C
+
+    restarts = C.N_FIT_RESTARTS if restarts is None else restarts
     counts = np.bincount(types, minlength=d).astype(np.float64)
-    rate = np.maximum(counts / horizon, 1e-3)
-
-    def objective_diag(x):
-        mu = x[:d]
-        diag = x[d:2 * d]
-        beta = np.full((d, d), x[-1])
-        alpha = np.diag(diag)
-        return _penalized(mu, alpha, beta, times, types, horizon)
-
-    x0 = np.concatenate([0.6 * rate, 0.15 * rate, [8.0]])
-    bounds = [(1e-4, 200.0)] * d + [(0.0, 80.0)] * d + [(0.05, 400.0)]
-    diag = optimize.minimize(objective_diag, x0, method="L-BFGS-B", bounds=bounds, options={"maxiter": 30})
-
-    def unpack_full(x):
-        mu = x[:d]
-        alpha = x[d:d + d * d].reshape(d, d)
-        beta = np.full((d, d), x[-1])
-        return mu, alpha, beta
-
-    alpha0 = np.diag(diag.x[d:2 * d])
-    full0 = np.concatenate([diag.x[:d], alpha0.ravel(), diag.x[-1:]])
-
-    def objective_full(x):
-        mu, alpha, beta = unpack_full(x)
-        return _penalized(mu, alpha, beta, times, types, horizon)
-
-    bounds = [(1e-4, 200.0)] * d + [(0.0, 80.0)] * (d * d) + [(0.05, 400.0)]
-    full = optimize.minimize(objective_full, full0, method="L-BFGS-B", bounds=bounds, options={"maxiter": 25})
-    mu_d, alpha_d, beta_d = diag.x[:d], np.diag(diag.x[d:2 * d]), np.full((d, d), diag.x[-1])
-    mu_f, alpha_f, beta_f = unpack_full(full.x)
-    nll_d = _penalized(mu_d, alpha_d, beta_d, times, types, horizon)
-    nll_f = _penalized(mu_f, alpha_f, beta_f, times, types, horizon)
-    if nll_f <= nll_d:
-        chosen, tag, nll = (mu_f, alpha_f, beta_f), "full", nll_f
-    else:
-        chosen, tag, nll = (mu_d, alpha_d, beta_d), "diagonal", nll_d
-    mu, alpha, beta = chosen
+    rate = np.maximum(counts / max(horizon, 1e-6), 1e-3)
+    bounds = [(1e-4, 50.0)] * d + [(0.0, 15.0)] * (d * d) + [(0.2, 40.0)]
+    rng = np.random.default_rng(seed)
+    starts = [np.concatenate([0.5 * rate, np.diag(0.2 * rate).ravel(), [5.0]])]
+    for _ in range(restarts):
+        starts.append(np.concatenate([
+            rate * rng.uniform(0.2, 0.9, size=d),
+            rng.uniform(0.0, 0.4, size=d * d) * float(rate.mean()),
+            [float(rng.uniform(1.0, 15.0))],
+        ]))
+    runs = []
+    best = None
+    for start in starts:
+        result = optimize.minimize(
+            lambda x: _penalized(*_unpack(x, d), times, types, horizon),
+            start,
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={"maxiter": 40, "ftol": 1e-10},
+        )
+        mu, alpha, beta = _unpack(result.x, d)
+        nll = float(_penalized(mu, alpha, beta, times, types, horizon))
+        row = {
+            "nll": nll,
+            "success": bool(result.success),
+            "nit": int(result.nit),
+            "beta": float(result.x[-1]),
+            "message": str(result.message),
+        }
+        runs.append(row)
+        if best is None or nll < best["nll"]:
+            best = {"nll": nll, "mu": mu, "alpha": alpha, "beta": beta, "success": bool(result.success), "nit": int(result.nit)}
+    surface = []
+    for factor in (0.25, 0.5, 1.0, 2.0, 4.0):
+        beta_value = float(np.clip(best["beta"][0, 0] * factor, 0.2, 40.0))
+        mu, alpha = best["mu"], best["alpha"]
+        beta = np.full((d, d), beta_value)
+        surface.append({"beta": beta_value, "nll": float(_penalized(mu, alpha, beta, times, types, horizon))})
+    on_bound = int(np.sum(best["alpha"] >= 14.99))
     return {
-        "mu": mu,
-        "alpha": alpha,
-        "beta": beta,
-        "nll": float(nll),
-        "form": tag,
-        "branching": branching_ratio(alpha, beta),
-        "diag_nll": float(nll_d),
-        "full_nll": float(nll_f),
-        "success_diag": bool(diag.success),
-        "success_full": bool(full.success),
+        "mu": best["mu"],
+        "alpha": best["alpha"],
+        "beta": best["beta"],
+        "nll": float(best["nll"]),
+        "form": "full",
+        "branching": branching_ratio(best["alpha"], best["beta"]),
+        "success": bool(best["success"]),
+        "nit": int(best["nit"]),
+        "restarts": runs,
+        "beta_surface": surface,
+        "alpha_on_upper_bound": on_bound,
+        "diag_nll": float(best["nll"]),
+        "full_nll": float(best["nll"]),
+        "success_diag": bool(best["success"]),
+        "success_full": bool(best["success"]),
+    }
+
+
+def estimate_state_gate(kinds, bid_size, ask_size, spread):
+    """Power-law queue and spread factors from a high/low split of the fit window."""
+    kinds = np.asarray(kinds)
+    bid_size = np.asarray(bid_size, dtype=np.float64)
+    ask_size = np.asarray(ask_size, dtype=np.float64)
+    spread = np.asarray(spread, dtype=np.float64)
+    n_ref = float(np.median(np.concatenate([bid_size, ask_size])))
+    spread_ref = float(np.median(spread))
+    n_ref = max(n_ref, 1.0)
+    spread_ref = max(spread_ref, 1.0)
+
+    def power(event_mask, size, ref):
+        if event_mask.sum() < 50:
+            return 0.0
+        high = size >= np.median(size)
+        # Compare the event share in the high bin with the time share of that bin.
+        # A positive power means the event is more common when `size` is large.
+        share_event = float(high[event_mask].mean())
+        share_time = float(high.mean())
+        if share_event <= 0.05 or share_event >= 0.95 or share_time <= 0.05 or share_time >= 0.95:
+            return 0.0
+        ratio = (share_event / (1.0 - share_event)) / (share_time / (1.0 - share_time))
+        q_high = float(size[high].mean())
+        q_low = float(size[~high].mean())
+        if q_high <= q_low:
+            return 0.0
+        return float(np.clip(np.log(ratio) / np.log(q_high / q_low), -1.0, 1.0))
+
+    cancel_power = 0.5 * (
+        power(kinds == 2, bid_size, n_ref) + power(kinds == 3, ask_size, n_ref)
+    )
+    limit_power = -0.5 * (
+        power(kinds == 0, bid_size, n_ref) + power(kinds == 1, ask_size, n_ref)
+    )
+    market_power = -0.5 * (
+        power(kinds == 4, ask_size, n_ref) + power(kinds == 5, bid_size, n_ref)
+    )
+    spread_power = 0.5 * (
+        power(kinds == 0, spread, spread_ref) + power(kinds == 1, spread, spread_ref)
+    )
+    return {
+        "n_ref": n_ref,
+        "spread_ref": spread_ref,
+        "cancel_power": float(cancel_power),
+        "limit_power": float(max(limit_power, 0.0)),
+        "market_power": float(max(market_power, 0.0)),
+        "spread_power": float(spread_power),
     }
 
 

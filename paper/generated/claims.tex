@@ -1,22 +1,18 @@
 % Generated from results.json. Do not edit by hand.
 
-The fitted branching ratio is 0.667. On the held-out half hour the Hawkes negative log-likelihood is -85670.8 against -10204.1 for a Poisson process with the training rates (2.3094 nats per event in favor of the Hawkes model). The time-rescaling KS statistic on that window is 0.276 (p=0.000, n=32678, mean increment 0.933). The test rejects an exact exponential-Hawkes fit. The likelihood comparison still favors Hawkes over Poisson.
+The fitted branching ratio is 0.622. On the held-out half hour the Hawkes negative log-likelihood is -6389.4 against 7018.9 for a Poisson process with the training rates (0.8951 nats per event in favor of the Hawkes model). The time-rescaling KS statistic on that window is 0.082 (p=0.000, n=14979, mean increment 1.027). The test rejects an exact exponential-Hawkes fit. The likelihood comparison still favors Hawkes over Poisson.
 
-\paragraph{Representation tests.}
-fill:jepa_pred>raw: difference 0.016 [0.007, 0.030], bootstrap p=0.009, paired t p=0.072, Welch p=0.072, Holm p=0.026, verdict supported.
-fill:jepa_pred>ae: difference 0.011 [0.001, 0.021], bootstrap p=0.020, paired t p=0.135, Welch p=0.267, Holm p=0.040, verdict supported.
-ahead:jepa_pred>raw: difference -0.019 [-0.025, -0.012], bootstrap p=0.000, paired t p=0.008, Welch p=0.008, Holm p=0.000, verdict not supported.
-ahead:jepa_pred>ae: difference -0.006 [-0.013, 0.002], bootstrap p=0.128, paired t p=0.191, Welch p=0.189, Holm p=0.128, verdict not supported.
-dmid:jepa_pred>raw: difference 0.023 [0.021, 0.025], bootstrap p=0.000, paired t p=0.000, Welch p=0.000, Holm p=0.000, verdict supported.
-dmid:jepa_pred>ae: difference 0.013 [0.011, 0.017], bootstrap p=0.000, paired t p=0.001, Welch p=0.000, Holm p=0.000, verdict supported.
-
-\paragraph{Policy tests.}
-ppo_jepa>ppo_raw: difference 17.450 [-13.150, 42.250], bootstrap p=0.193, paired t p=0.332, Welch p=0.273, Holm p=0.578, verdict not supported.
-ppo_jepa>as: difference -10.450 [-31.650, 7.300], bootstrap p=0.345, paired t p=0.412, Welch p=0.474, Holm p=0.690, verdict not supported.
-planner>ppo_raw: difference 37.600 [7.000, 68.200], bootstrap p=0.015, paired t p=0.095, Welch p=0.037, Holm p=0.062, verdict suggestive.
-planner>as: difference 9.700 [-27.500, 38.417], bootstrap p=0.569, paired t p=0.642, Welch p=0.511, Holm p=0.690, verdict not supported.
-
-\paragraph{Flow tests.}
-latent_advantage_hawkes>poisson: difference 26.950 [-7.850, 61.350], bootstrap p=0.143, paired t p=0.262, Welch p=0.190, Holm p=0.143, verdict not supported.
-planner_advantage_hawkes>poisson: difference 42.050 [1.700, 81.050], bootstrap p=0.029, paired t p=0.159, Welch p=0.081, Holm p=0.058, verdict suggestive.
+\paragraph{Confirmatory tests.}
+fill:jepa_pred>raw: difference 0.008 [-0.010, 0.026], paired t p=0.374, Holm p=1.000, Cohen dz=0.204, verdict not supported.
+fill:jepa_pred>ae: difference 0.008 [-0.016, 0.032], paired t p=0.494, Holm p=1.000, Cohen dz=0.156, verdict not supported.
+ahead:jepa_pred>raw: difference 0.004 [-0.018, 0.025], paired t p=0.738, Holm p=1.000, Cohen dz=0.076, verdict not supported.
+ahead:jepa_pred>ae: difference -0.010 [-0.023, 0.004], paired t p=0.156, Holm p=1.000, Cohen dz=-0.330, verdict not supported.
+dmid:jepa_pred>raw: difference -0.003 [-0.033, 0.028], paired t p=0.855, Holm p=1.000, Cohen dz=-0.041, verdict not supported.
+dmid:jepa_pred>ae: difference -0.013 [-0.021, -0.005], paired t p=0.003, Holm p=0.033, Cohen dz=-0.750, verdict not supported. The estimate is opposite the hypothesis and the unadjusted paired t-test is significant.
+ppo_jepa>ppo_raw: difference 5.779 [-6.317, 17.875], paired t p=0.330, Holm p=1.000, Cohen dz=0.224, verdict not supported.
+ppo_jepa>as: difference 35.096 [24.581, 45.611], paired t p=0.000, Holm p=0.000, Cohen dz=1.562, verdict supported.
+planner>ppo_raw: difference -31.112 [-42.571, -19.653], paired t p=0.000, Holm p=0.000, Cohen dz=-1.309, verdict not supported. The estimate is opposite the hypothesis and the unadjusted paired t-test is significant.
+planner>as: difference -0.958 [-9.580, 7.663], paired t p=0.818, Holm p=1.000, Cohen dz=-0.054, verdict not supported.
+latent_advantage_hawkes>poisson: difference 6.042 [-12.021, 24.105], paired t p=0.492, Holm p=1.000, Cohen dz=0.157, verdict not supported.
+planner_advantage_hawkes>poisson: difference 4.857 [-16.825, 26.540], paired t p=0.644, Holm p=1.000, Cohen dz=0.108, verdict not supported.
 

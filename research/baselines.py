@@ -38,8 +38,8 @@ def avellaneda_stoikov(gamma, k):
             return (None, None)
         bid_px = ctx.mid + shift - half
         ask_px = ctx.mid + shift + half
-        bid_off = int(np.clip(np.rint(ctx.best_bid - bid_px), 0, 20))
-        ask_off = int(np.clip(np.rint(ask_px - ctx.best_ask), 0, 20))
+        bid_off = int(np.clip(np.rint(ctx.best_bid - bid_px), -2, 20))
+        ask_off = int(np.clip(np.rint(ask_px - ctx.best_ask), -2, 20))
         if ctx.inventory >= C.INV_LIMIT:
             bid_off = None
         if ctx.inventory <= -C.INV_LIMIT:

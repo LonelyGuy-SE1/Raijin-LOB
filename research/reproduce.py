@@ -1,33 +1,31 @@
-"""Reproduce calibration, probes, policies, and the paper tables.
+"""Reproduce the rerun specified in HYPOTHESES.md.
 
-Run from the repository root, with the pybind module on PYTHONPATH:
-
-    PYTHONPATH=build:. .venv/bin/python -m research.reproduce
+    PYTHONPATH=build:. python -m research.reproduce
 """
 
 import json
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
 import torch
 from scipy import stats
+from sklearn.linear_model import Ridge
+from sklearn.preprocessing import StandardScaler
 
 from research import config as C
-from research.agents import gk_encode, train_ppo
-from research.baselines import (
-    Scripted, as_grid, avellaneda_stoikov, fixed_spread, hold, join_touch, lin_grid, linear_inventory,
-)
-from research.calibrate import fit_hawkes, fit_marks, ks_exponential, nll_and_increments, poisson_nll
-from research.data import book_path, load_window, price_span
-from research.eval import (
-    acf, bin_series, collect, compare, evaluate_probe, far_quote_check, pack_method, scale_kernel,
-    score_scripted, score_trained, signature, simulate_path, supervised_arrays, tune,
-)
-from research.flow import ExpHawkes, branching_ratio, poisson_kernel, stationary_rates
-from research.jepa import Planner, latent_encode, train_ae, train_jepa
+from research.baselines import as_grid, avellaneda_stoikov, lin_grid, linear_inventory
+from research.calibrate import estimate_state_gate, fit_hawkes, fit_marks, ks_exponential, nll_and_increments, poisson_nll
+from research.data import book_path, collapse_bursts, load_gate_sample, load_window
+from research.eval import acf, bin_series, pack_method, signature, simulate_path
+from research.features import N_ACTIONS, join_action
+from research.flow import ExpHawkes, poisson_kernel, stationary_rates
+from research.jepa import JEPA, embed_batch, predict_all, train_ae, train_jepa
+from research.probes import episode_scores
 from research.report import write_outputs
-from research.stats import holm, one_sample
+from research.stats import holm, paired_t_test
+from research.workers import eval_job, train_job
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "results"
@@ -56,357 +54,585 @@ def save(payload):
 
 
 def relative(window):
-    times = window["time"] - window["t0"]
-    return times, window["kind"], window["t1"] - window["t0"]
+    return window["time"] - window["t0"], window["kind"], window["t1"] - window["t0"]
 
 
-def train_learned(kernel, marks, train_rows, test_rows, with_ae, with_gk, label):
-    print(f"training learned agents on {label}", flush=True)
-    make = lambda seed: __import__("research.env", fromlist=["MarketMakingEnv"]).MarketMakingEnv(kernel, marks, seed=seed)
-    raw, jepa_agents, ae_agents, gk_agents, planners, probes, curves = [], [], [], [], [], [], {}
-    models = []
-    aes = []
-    for index, seed in enumerate(C.TRAIN_SEEDS):
-        print(f"  seed {seed}", flush=True)
-        model, _loss = train_jepa(train_rows["context"], train_rows["action"], train_rows["future"], seed)
-        models.append(model)
-        ae = None
-        if with_ae:
-            ae, _ = train_ae(train_rows["context"], seed)
-            aes.append(ae)
-        probe = evaluate_probe(model, ae if ae is not None else aes[0] if aes else _dummy_ae(train_rows), train_rows, test_rows)
-        # AE is required for the probe comparison. Hawkes always passes with_ae.
-        probes.append(probe)
-        planners.append(Planner(model, probe["reward_probe"]))
-        agent, info = train_ppo(make, seed)
-        raw.append(agent)
-        curves.setdefault("ppo_raw", []).append(info["curve"])
-        agent, info = train_ppo(make, seed, encode=latent_encode(model.context), obs_dim=C.JEPA_LATENT)
-        jepa_agents.append(agent)
-        curves.setdefault("ppo_jepa", []).append(info["curve"])
-        if with_ae:
-            agent, info = train_ppo(make, seed, encode=latent_encode(ae.encoder), obs_dim=C.JEPA_LATENT)
-            ae_agents.append(agent)
-            curves.setdefault("ppo_ae", []).append(info["curve"])
-        if with_gk:
-            agent, info = train_ppo(make, seed, encode=gk_encode, obs_dim=3)
-            gk_agents.append(agent)
-            curves.setdefault("ppo_gk", []).append(info["curve"])
+def windows_from(trajs, lead):
+    width = C.JEPA_WINDOW
+    context, future, action, fill, ahead, dmid, reward, cliff, episode = [], [], [], [], [], [], [], [], []
+    for index, rows in enumerate(trajs):
+        obs = np.stack([row["obs"] for row in rows])
+        last = len(rows) - (2 * width + lead)
+        for t in range(max(last, 0)):
+            context.append(obs[t:t + width].reshape(-1))
+            future_slice = rows[t + width + lead:t + 2 * width + lead]
+            future.append(obs[t + width + lead:t + 2 * width + lead].reshape(-1))
+            action.append(rows[t + width - 1]["action"])
+            fill.append(1.0 if any(row["fill"] > 0 for row in future_slice) else 0.0)
+            ahead.append(float(np.mean([row["ahead"] for row in future_slice])))
+            dmid.append(float(future_slice[-1]["mid"] - rows[t + width - 1]["mid"]))
+            reward.append(float(np.sum([row["reward"] for row in future_slice])))
+            spreads = [row["obs"][0] * 10.0 for row in rows[t:t + 2 * width + lead]]
+            cliff.append(int(max(spreads) - min(spreads) >= 5.0))
+            episode.append(index)
     return {
-        "ppo_raw": raw,
-        "ppo_jepa": jepa_agents,
-        "ppo_ae": ae_agents,
-        "ppo_gk": gk_agents,
-        "planner": planners,
-        "models": models,
-        "aes": aes,
-        "probes": probes,
-        "curves": curves,
+        "context": np.asarray(context, dtype=np.float32),
+        "future": np.asarray(future, dtype=np.float32),
+        "action": np.asarray(action, dtype=np.int64),
+        "fill": np.asarray(fill, dtype=np.float64),
+        "ahead": np.asarray(ahead, dtype=np.float64),
+        "dmid": np.asarray(dmid, dtype=np.float64),
+        "reward": np.asarray(reward, dtype=np.float64),
+        "cliff": np.asarray(cliff, dtype=np.int64),
+        "episode": np.asarray(episode, dtype=np.int64),
     }
 
 
-def _dummy_ae(rows):
-    model, _ = train_ae(rows["context"], 0)
-    return model
+def collect(spec, seeds, steps, opponent):
+    from research.workers import _build
+
+    spec = dict(spec)
+    spec["opponent"] = opponent
+    spec["episode_steps"] = steps
+    trajs = []
+    for seed in seeds:
+        env = _build(spec, seed)
+        obs, info = env.reset(seed=seed)
+        rng = np.random.default_rng(C.MASTER_SEED + int(seed))
+        rows = []
+        for _ in range(steps):
+            action = int(rng.integers(N_ACTIONS)) if rng.random() < 0.5 else join_action()
+            filled_before = info["filled"]
+            _obs, reward, terminated, truncated, info = env.step(action)
+            rows.append({
+                "obs": np.asarray(obs, dtype=np.float32),
+                "action": int(action),
+                "fill": float(info["filled"] - filled_before),
+                "ahead": float(info["ahead_bid"]),
+                "mid": float(info["mid"]),
+                "reward": float(reward),
+            })
+            obs = _obs
+            if terminated or truncated:
+                break
+        trajs.append(rows)
+    return trajs
 
 
-def metric_matrix(block, key):
-    return [row[key] for row in block["per_seed"]]
+def spec_base(mu, alpha, beta, marks, gate, state=True, poisson=False, opponent="none"):
+    return {
+        "mu": np.asarray(mu),
+        "alpha": np.asarray(alpha),
+        "beta": np.asarray(beta),
+        "limit": marks.limit_depth,
+        "cancel": marks.cancel_depth,
+        "sizes": np.asarray(marks.sizes),
+        "gate": gate,
+        "state": state,
+        "poisson": poisson,
+        "opponent": opponent,
+        "n_actions": N_ACTIONS,
+        "latent": C.JEPA_LATENT,
+        "jepa_kwargs": {"split": True, "use_ortho": True, "use_cliff": True, "use_action": True, "use_vicreg": True},
+    }
+
+
+def run_train(jobs):
+    import torch
+    folder = OUT / "checkpoints"
+    folder.mkdir(parents=True, exist_ok=True)
+    pending = []
+    done = []
+    for job in jobs:
+        path = folder / f"{job['flow']}_{job['kind']}_{job['seed']}.pt"
+        if path.exists():
+            done.append(torch.load(path, weights_only=False))
+        else:
+            pending.append(job)
+    print(f"  checkpoints {len(done)} pending {len(pending)}", flush=True)
+    if pending:
+        fresh = run_pool(train_job, pending)
+        for row in fresh:
+            torch.save(row, folder / f"{row['flow']}_{row['kind']}_{row['seed']}.pt")
+            done.append(row)
+    return done
+
+
+def run_pool(fn, jobs):
+    if not jobs:
+        return []
+    ctx = __import__("multiprocessing").get_context("spawn")
+    out = []
+    with ProcessPoolExecutor(max_workers=C.N_WORKERS, mp_context=ctx) as pool:
+        futures = [pool.submit(fn, job) for job in jobs]
+        for index, future in enumerate(as_completed(futures), start=1):
+            out.append(future.result())
+            if index == 1 or index % 10 == 0 or index == len(jobs):
+                print(f"  finished {index}/{len(jobs)}", flush=True)
+    return out
+
+
+def group_eval(results, n_seeds):
+    buckets = {}
+    for item in results:
+        buckets.setdefault(item["policy"], []).append(item)
+    packed = {}
+    for name, items in buckets.items():
+        items = sorted(items, key=lambda row: row["seed"] if row["seed"] is not None else -1)
+        seed_rows = []
+        for item in items:
+            rows = item["rows"]
+            def mean_key(key):
+                vals = [row[key] for row in rows if row[key] is not None]
+                return float(np.mean(vals)) if vals else None
+            seed_rows.append({
+                "seed": int(item["seed"]) if item["seed"] is not None else -1,
+                "wealth": mean_key("wealth"),
+                "return": mean_key("return"),
+                "sharpe": mean_key("sharpe"),
+                "filled": mean_key("filled"),
+                "fill_rate": mean_key("fill_rate"),
+                "mean_abs_inv": mean_key("mean_abs_inv"),
+                "end_inv": mean_key("end_inv"),
+                "capacity_rejects": mean_key("capacity_rejects"),
+            })
+        packed[name] = pack_method(seed_rows)
+    return packed
+
+
+def verdict(diff, pvalue, holm_p):
+    if diff is None or holm_p is None:
+        return "not supported"
+    if diff > 0 and holm_p < 0.05:
+        return "supported"
+    if diff > 0 and pvalue is not None and pvalue < 0.05:
+        return "suggestive"
+    return "not supported"
 
 
 def main():
     started = time.time()
-    torch.set_num_threads(4)
-    print("loading LOBSTER windows", flush=True)
+    torch.set_num_threads(1)
+    print("loading and fitting", flush=True)
     fit_w = load_window(*C.FIT_WINDOW)
     val_w = load_window(*C.VAL_WINDOW)
     test_w = load_window(*C.TEST_WINDOW)
     fit_t, fit_k, fit_h = relative(fit_w)
     val_t, val_k, val_h = relative(val_w)
     test_t, test_k, test_h = relative(test_w)
-    print(f"events fit/val/test {len(fit_t)}/{len(val_t)}/{len(test_t)}", flush=True)
-
-    print("fitting Hawkes", flush=True)
-    fitted = fit_hawkes(fit_t, fit_k, fit_h)
+    fit_tc, fit_kc = collapse_bursts(fit_t, fit_k)
+    val_tc, val_kc = collapse_bursts(val_t, val_k)
+    test_tc, test_kc = collapse_bursts(test_t, test_k)
+    # Keep the collapsed clock consistent: times are still absolute within the window.
+    fitted = fit_hawkes(fit_tc, fit_kc, fit_h)
     mu, alpha, beta = fitted["mu"], fitted["alpha"], fitted["beta"]
-    kernel = ExpHawkes(mu, alpha, beta)
-    combined_t = np.concatenate([val_t, test_t + val_h])
-    combined_k = np.concatenate([val_k, test_k])
-    test_nll, test_inc = nll_and_increments(mu, alpha, beta, combined_t, combined_k, len(val_t), val_h + test_h)
-    train_nll, train_inc = nll_and_increments(mu, alpha, beta, fit_t, fit_k, 0, fit_h)
-    test_counts = np.bincount(test_k, minlength=6).astype(np.float64)
-    train_counts = np.bincount(fit_k, minlength=6).astype(np.float64)
+    kinds, bid_sz, ask_sz, spreads = load_gate_sample(*C.FIT_WINDOW)
+    gate = estimate_state_gate(kinds, bid_sz, ask_sz, spreads)
+    combined_t = np.concatenate([val_tc, test_tc + val_h])
+    combined_k = np.concatenate([val_kc, test_kc])
+    test_nll, test_inc = nll_and_increments(mu, alpha, beta, combined_t, combined_k, len(val_tc), val_h + test_h)
+    raw_combined_t = np.concatenate([val_t, test_t + val_h])
+    raw_combined_k = np.concatenate([val_k, test_k])
+    _raw_nll, raw_inc = nll_and_increments(mu, alpha, beta, raw_combined_t, raw_combined_k, len(val_t), val_h + test_h)
+    train_counts = np.bincount(fit_kc, minlength=6).astype(np.float64)
+    test_counts = np.bincount(test_kc, minlength=6).astype(np.float64)
     pois_mu = np.maximum(train_counts / fit_h, 1e-8)
     pois_test = poisson_nll(pois_mu, test_counts, test_h)
-    calibration = {
-        "source": "LOBSTER AAPL 2012-06-21 level 10, via the public sample mirror",
-        "windows_seconds_from_midnight": {
-            "fit": list(C.FIT_WINDOW), "val": list(C.VAL_WINDOW), "test": list(C.TEST_WINDOW),
-        },
-        "n_fit": int(len(fit_t)), "n_val": int(len(val_t)), "n_test": int(len(test_t)),
-        "form": fitted["form"],
-        "mu": mu, "alpha": alpha, "beta": beta,
-        "branching": fitted["branching"],
-        "train_nll": train_nll,
-        "test_nll_hawkes": test_nll,
-        "test_nll_poisson": pois_test,
-        "test_ll_difference_per_event": float((pois_test - test_nll) / max(len(test_t), 1)),
-        "ks_test": ks_exponential(test_inc),
-        "ks_train": ks_exponential(train_inc),
-        "qq_increments": np.quantile(test_inc, np.linspace(0.01, 0.99, 80)),
-        "qq_exponential": stats.expon.ppf(np.linspace(0.01, 0.99, 80)),
-        "type_counts_fit": train_counts,
-        "stationary_rates": stationary_rates(mu, alpha, beta),
-        "optimizer": {"diag_nll": fitted["diag_nll"], "full_nll": fitted["full_nll"],
-                      "success_diag": fitted["success_diag"], "success_full": fitted["success_full"]},
-    }
     marks = fit_marks(fit_w)
+    kernel = ExpHawkes(mu, alpha, beta)
     print("stylized facts", flush=True)
-    real_t, real_spread, real_mid = book_path(*C.TEST_WINDOW, stride=1)
-    sims = [simulate_path(kernel, marks, 300 + i, test_h) for i in range(5)]
+    real_t, real_spread, real_mid = book_path(*C.TEST_WINDOW, stride=2)
+    sims = [simulate_path(kernel, marks, 300 + i, test_h, state_dependent=True, gate_params=gate) for i in range(3)]
     sim_spread = np.concatenate([sim["spread"] for sim in sims])
     real_s = real_spread[np.isfinite(real_spread)]
     sim_s = sim_spread[np.isfinite(sim_spread)]
-    ks_spread = stats.ks_2samp(real_s[:: max(len(real_s) // 8000, 1)], sim_s[:: max(len(sim_s) // 8000, 1)])
-    real_counts = bin_series(test_t, test_h)
-    sim_counts = np.mean([bin_series(sim["time"], test_h) for sim in sims], axis=0)
-    real_abs = np.abs(np.diff(real_mid[:: max(len(real_mid) // 4000, 1)]))
-    sim_abs = np.abs(np.diff(sims[0]["mid"]))
-    taus = [1, 2, 5, 10, 30, 60]
+    ks_spread = stats.ks_2samp(real_s[::max(len(real_s) // 4000, 1)], sim_s[::max(len(sim_s) // 4000, 1)])
+    calibration = {
+        "n_fit_raw": int(len(fit_t)),
+        "n_fit_collapsed": int(len(fit_tc)),
+        "n_test_collapsed": int(len(test_tc)),
+        "form": fitted["form"],
+        "mu": mu,
+        "alpha": alpha,
+        "beta": beta,
+        "branching": fitted["branching"],
+        "success": fitted["success"],
+        "nit": fitted["nit"],
+        "alpha_on_upper_bound": fitted["alpha_on_upper_bound"],
+        "restarts": fitted["restarts"],
+        "beta_surface": fitted["beta_surface"],
+        "state_gate": gate,
+        "test_nll_hawkes": test_nll,
+        "test_nll_poisson": pois_test,
+        "test_ll_difference_per_event": float((pois_test - test_nll) / max(len(test_tc), 1)),
+        "ks_test": ks_exponential(test_inc),
+        "ks_test_raw_timestamps": ks_exponential(raw_inc),
+        "stationary_rates": stationary_rates(mu, alpha, beta),
+        "windows_seconds_from_midnight": {
+            "fit": list(C.FIT_WINDOW), "val": list(C.VAL_WINDOW), "test": list(C.TEST_WINDOW),
+        },
+    }
     stylized = {
         "spread_ks": float(ks_spread.statistic),
         "spread_ks_p": float(ks_spread.pvalue),
         "real_spread_mean": float(np.mean(real_s)),
         "sim_spread_mean": float(np.mean(sim_s)),
-        "real_count_acf": acf(real_counts),
-        "sim_count_acf": acf(sim_counts),
-        "real_vol_acf": acf(real_abs),
-        "sim_vol_acf": acf(sim_abs),
-        "taus": taus,
-        "real_signature": signature(real_t, real_mid, test_h, taus),
-        "sim_signature": np.mean([signature(sim["time"], sim["mid"], test_h, taus) for sim in sims], axis=0),
+        "real_count_acf": acf(bin_series(test_tc, test_h)),
+        "sim_count_acf": acf(np.mean([bin_series(sim["time"], test_h) for sim in sims], axis=0)),
+        "real_vol_acf": acf(np.abs(np.diff(real_mid[::max(len(real_mid) // 3000, 1)]))),
+        "sim_vol_acf": acf(np.abs(np.diff(sims[0]["mid"]))),
+        "taus": [1, 2, 5, 10, 30, 60],
+        "real_signature": signature(real_t, real_mid, test_h, [1, 2, 5, 10, 30, 60]),
+        "sim_signature": np.mean([signature(sim["time"], sim["mid"], test_h, [1, 2, 5, 10, 30, 60]) for sim in sims], axis=0),
         "replenish_fraction": float(np.mean([sim["replenish"] / max(sim["events"], 1) for sim in sims])),
         "spread_repair_fraction": float(np.mean([sim["spread_repairs"] / max(sim["events"], 1) for sim in sims])),
         "rejected_cancel_fraction": float(np.mean([sim["rejected_cancels"] / max(sim["events"], 1) for sim in sims])),
-        "out_of_range": int(np.sum([sim["out_of_range"] for sim in sims])),
         "capacity_rejects": int(np.sum([sim["capacity_rejects"] for sim in sims])),
+        "out_of_range": int(np.sum([sim["out_of_range"] for sim in sims])),
         "sim_events": [int(sim["events"]) for sim in sims],
     }
-    payload = {"calibration": calibration, "stylized": stylized}
+    base = spec_base(mu, alpha, beta, marks, gate, state=True)
+    payload = {"calibration": calibration, "stylized": stylized, "hypotheses_commit": C.HYPOTHESES_COMMIT}
     save(payload)
 
-    print("behavior data and models", flush=True)
-    pois = poisson_kernel(kernel)
-    hawkes_train = supervised_arrays(collect(kernel, marks, C.TRAIN_SEEDS, C.JEPA_STEPS), C.JEPA_HORIZON)
-    hawkes_test = supervised_arrays(collect(kernel, marks, C.PROBE_SEEDS, C.JEPA_STEPS), C.JEPA_HORIZON)
-    pois_train = supervised_arrays(collect(pois, marks, C.TRAIN_SEEDS, C.JEPA_STEPS), C.JEPA_HORIZON)
-    pois_test = supervised_arrays(collect(pois, marks, C.PROBE_SEEDS, C.JEPA_STEPS), C.JEPA_HORIZON)
-    learned_h = train_learned(kernel, marks, hawkes_train, hawkes_test, True, True, "hawkes")
-    learned_p = train_learned(pois, marks, pois_train, pois_test, False, False, "poisson")
+    print("probe data and world models", flush=True)
+    train_traj = collect(base, C.PROBE_TRAIN_SEEDS, C.JEPA_STEPS, "touch")
+    test_traj = collect(base, C.PROBE_TEST_SEEDS, C.JEPA_STEPS, "touch")
+    held_traj = collect(base, C.PROBE_TEST_SEEDS, C.JEPA_STEPS, "skew")
+    train_w = windows_from(train_traj, C.JEPA_LEAD)
+    test_wds = windows_from(test_traj, C.JEPA_LEAD)
+    print(f"windows train {len(train_w['fill'])} test {len(test_wds['fill'])} fill rate {train_w['fill'].mean():.3f}", flush=True)
+    print("poisson world models", flush=True)
+    pois_spec = spec_base(mu, alpha, beta, marks, gate, state=True, poisson=True)
+    pois_train = windows_from(collect(pois_spec, C.PROBE_TRAIN_SEEDS, C.JEPA_STEPS, "touch"), C.JEPA_LEAD)
+    pois_models = []
+    for seed in C.TRAIN_SEEDS:
+        model, _loss = train_jepa(pois_train["context"], pois_train["action"], pois_train["future"], seed, cliffs=pois_train["cliff"])
+        pois_models.append(model)
+    models = []
+    aes = []
+    for seed in C.TRAIN_SEEDS:
+        model, _loss = train_jepa(train_w["context"], train_w["action"], train_w["future"], seed, cliffs=train_w["cliff"])
+        ae, _ = train_ae(train_w["context"], seed)
+        models.append(model)
+        aes.append(ae)
+        if seed % 5 == 0:
+            print(f"  world model seed {seed}", flush=True)
 
-    print("tuning scripted baselines on train seeds only", flush=True)
-    as_h, as_table_h = tune(avellaneda_stoikov, as_grid(), kernel, marks)
-    as_p, as_table_p = tune(avellaneda_stoikov, as_grid(), pois, marks)
-    lin_h, lin_table_h = tune(linear_inventory, lin_grid(), kernel, marks)
-    scripted_h = {
-        "hold": Scripted(hold, "hold"),
-        "fixed": Scripted(fixed_spread, "fixed"),
-        "join": Scripted(join_touch, "join"),
-        "as": Scripted(avellaneda_stoikov(*as_h), "as"),
-        "lin": Scripted(linear_inventory(*lin_h), "lin"),
-    }
-    scripted_p = {
-        "hold": Scripted(hold, "hold"),
-        "fixed": Scripted(fixed_spread, "fixed"),
-        "join": Scripted(join_touch, "join"),
-        "as": Scripted(avellaneda_stoikov(*as_p), "as"),
-        "lin": Scripted(linear_inventory(*lin_h), "lin"),
-    }
+    def latent_matrix(model, frame, kind):
+        if kind == "raw":
+            return frame["context"]
+        if kind == "ae":
+            return None
+        z = embed_batch(model, frame["context"])
+        if kind == "jepa_ctx":
+            return z
+        import torch as _torch
+        with _torch.no_grad():
+            pred = model.predictor(_torch.tensor(z), _torch.tensor(frame["action"])).numpy()
+        return pred
 
-    def evaluate_flow(kernel_f, learned, scripted, label):
-        print(f"evaluating {label}", flush=True)
-        block = {}
-        for name, agent in scripted.items():
-            print(f"  {name}", flush=True)
-            block[name] = pack_method(score_scripted(agent, kernel_f, marks, C.N_REPS))
-        for name in ("ppo_raw", "ppo_jepa", "planner"):
-            if learned[name]:
-                print(f"  {name}", flush=True)
-                block[name] = pack_method(score_trained(learned[name], kernel_f, marks, C.N_REPS))
-        if learned["ppo_ae"]:
-            print("  ppo_ae", flush=True)
-            block["ppo_ae"] = pack_method(score_trained(learned["ppo_ae"], kernel_f, marks, C.N_REPS))
-        if learned["ppo_gk"]:
-            print("  ppo_gk", flush=True)
-            block["ppo_gk"] = pack_method(score_trained(learned["ppo_gk"], kernel_f, marks, C.N_REPS))
-        return block
+    def per_episode(kind, model, ae):
+        x_train = latent_matrix(model, train_w, kind) if kind != "ae" else embed_batch_ae(ae, train_w["context"])
+        x_test = latent_matrix(model, test_wds, kind) if kind != "ae" else embed_batch_ae(ae, test_wds["context"])
+        return {
+            "fill": episode_scores(x_train, train_w["fill"], x_test, test_wds["fill"], test_wds["episode"], "auc"),
+            "ahead": episode_scores(x_train, train_w["ahead"], x_test, test_wds["ahead"], test_wds["episode"], "r2"),
+            "dmid": episode_scores(x_train, train_w["dmid"], x_test, test_wds["dmid"], test_wds["episode"], "r2"),
+        }
 
-    hawkes_eval = evaluate_flow(kernel, learned_h, scripted_h, "hawkes")
-    pois_eval = evaluate_flow(pois, learned_p, scripted_p, "poisson")
+    # Average the five reference inits (seeds 0-4) for the confirmatory probe, episode by episode.
+    ref = C.ABLATION_SEEDS
+    probe_bank = {kind: [] for kind in ("raw", "ae", "jepa_ctx", "jepa_pred")}
+    for seed in ref:
+        probe_bank["raw"].append(per_episode("raw", models[seed], aes[seed]))
+        probe_bank["ae"].append(per_episode("ae", models[seed], aes[seed]))
+        probe_bank["jepa_ctx"].append(per_episode("jepa_ctx", models[seed], aes[seed]))
+        probe_bank["jepa_pred"].append(per_episode("jepa_pred", models[seed], aes[seed]))
 
-    rng = np.random.default_rng(C.MASTER_SEED)
-    families = {"representation": [], "policy": [], "flow": []}
+    def align(rows):
+        keys = set(rows[0])
+        for row in rows[1:]:
+            keys &= set(row)
+        keys = sorted(keys)
+        return np.array([float(np.mean([row[key] for row in rows])) for key in keys])
 
-    def add(family, name, result):
-        families[family].append({"name": name, **result})
+    probe_means = {kind: {target: align([item[target] for item in probe_bank[kind]]) for target in ("fill", "ahead", "dmid")} for kind in probe_bank}
 
-    def probe_values(learned, target, kind):
-        return [probe[target][kind] for probe in learned["probes"]]
+    def ridge_for(model, frame):
+        z = embed_batch(model, frame["context"])
+        import torch as _torch
+        with _torch.no_grad():
+            pred = model.predictor(_torch.tensor(z), _torch.tensor(frame["action"])).numpy()
+        scaler = StandardScaler().fit(pred)
+        ridge = Ridge(alpha=1.0, random_state=0).fit(scaler.transform(pred), frame["reward"])
+        return scaler, ridge
 
-    for target in ("fill", "ahead", "dmid"):
-        raw_point = probe_values(learned_h, target, "raw")[0]
-        jepa_vals = probe_values(learned_h, target, "jepa_pred")
-        ae_vals = probe_values(learned_h, target, "ae")
-        add("representation", f"{target}:jepa_pred>raw", one_sample(jepa_vals, raw_point, rng))
-        add("representation", f"{target}:jepa_pred>ae", compare(jepa_vals, ae_vals, rng))
+    print("tuning AS", flush=True)
+    as_params, as_table = tune_as(base)
+    as_params_p, as_table_p = tune_as(pois_spec)
+    lin_params, lin_table = tune_lin(base)
+
+    print("training PPO", flush=True)
+    jobs = []
+    for flow_name, poisson in (("hawkes", False), ("poisson", True)):
+        kinds = ("raw", "jepa", "ae", "gk") if flow_name == "hawkes" else ("raw", "jepa")
+        bank = models if flow_name == "hawkes" else pois_models
+        for seed in C.TRAIN_SEEDS:
+            for kind in kinds:
+                job = dict(base)
+                job.update({
+                    "seed": int(seed),
+                    "kind": kind,
+                    "flow": flow_name,
+                    "poisson": poisson,
+                    "jepa_state": bank[seed].state_dict() if kind == "jepa" else None,
+                    "ae_state": aes[seed].state_dict() if kind == "ae" else None,
+                    "jepa_kwargs": dict(base["jepa_kwargs"]),
+                })
+                jobs.append(job)
+    trained = run_train(jobs)
+    print(f"trained {len(trained)} policies", flush=True)
+
+    print("evaluating", flush=True)
+    episodes = [C.EVAL_EPISODE_BASE + i for i in range(C.N_EVAL)]
+    by_seed = {seed: [episode for episode in episodes if (episode - C.EVAL_EPISODE_BASE) % 20 == seed] for seed in C.TRAIN_SEEDS}
+    eval_jobs = []
+    lookup = {(row["flow"], row["kind"], row["seed"]): row for row in trained}
+    for flow_name, poisson in (("hawkes", False), ("poisson", True)):
+        for seed in C.TRAIN_SEEDS:
+            for policy in ("hold", "fixed", "join", "as", "lin"):
+                job = dict(base)
+                job.update({
+                    "policy": policy, "seed": int(seed), "poisson": poisson, "kind": "raw",
+                    "episodes": by_seed[seed], "as_params": as_params if flow_name == "hawkes" else as_params_p, "lin_params": lin_params,
+                    "flow": flow_name,
+                })
+                eval_jobs.append(job)
+            bank = models if flow_name == "hawkes" else pois_models
+            frame = train_w if flow_name == "hawkes" else pois_train
+            for kind, policy in (("raw", "ppo_raw"), ("jepa", "ppo_jepa")):
+                row = lookup[(flow_name, kind, int(seed))]
+                job = dict(base)
+                job.update({
+                    "policy": policy, "seed": int(seed), "poisson": poisson, "kind": kind,
+                    "episodes": by_seed[seed], "state": row["state"], "flow": flow_name,
+                    "jepa_state": bank[seed].state_dict() if kind == "jepa" else None,
+                    "jepa_kwargs": dict(base["jepa_kwargs"]),
+                })
+                eval_jobs.append(job)
+            if flow_name == "hawkes":
+                for kind, policy in (("ae", "ppo_ae"), ("gk", "ppo_gk")):
+                    row = lookup[(flow_name, kind, int(seed))]
+                    job = dict(base)
+                    job.update({
+                        "policy": policy, "seed": int(seed), "poisson": False, "kind": kind,
+                        "episodes": by_seed[seed], "state": row["state"], "flow": flow_name,
+                        "ae_state": aes[seed].state_dict() if kind == "ae" else None,
+                    })
+                    eval_jobs.append(job)
+            scaler, ridge = ridge_for(bank[seed], frame)
+            job = dict(base)
+            job.update({
+                "policy": "planner", "seed": int(seed), "poisson": poisson, "kind": "jepa",
+                "episodes": by_seed[seed], "flow": flow_name,
+                "jepa_state": bank[seed].state_dict(), "jepa_kwargs": dict(base["jepa_kwargs"]),
+                "scaler": scaler, "ridge": ridge,
+            })
+            eval_jobs.append(job)
+    evaluated = run_pool(eval_job, eval_jobs)
+    hawkes_rows = [row for row in evaluated if row.get("flow", "hawkes") == "hawkes" or (row["policy"] != "planner" and False)]
+    # eval_job does not return flow. Encode it in the policy name via the job. Fix: include flow in the return.
+    print("eval jobs finished", len(evaluated), flush=True)
+
+    # The worker return does not include flow. Re-tag by splitting the job list order.
+    # Safer: have eval_job echo spec fields. It returns policy and seed only.
+    # Rebuild tags from eval_jobs paired with results (pool.map preserves order).
+    for job, row in zip(eval_jobs, evaluated):
+        row["flow"] = job["flow"]
+    hawkes_eval = group_eval([row for row in evaluated if row["flow"] == "hawkes"], 20)
+    pois_eval = group_eval([row for row in evaluated if row["flow"] == "poisson"], 20)
+
+    tests = []
+
+    def add(name, left, right):
+        result = paired_t_test(left, right)
+        result["name"] = name
+        tests.append(result)
+
+    add("fill:jepa_pred>raw", probe_means["jepa_pred"]["fill"], probe_means["raw"]["fill"])
+    add("fill:jepa_pred>ae", probe_means["jepa_pred"]["fill"], probe_means["ae"]["fill"])
+    add("ahead:jepa_pred>raw", probe_means["jepa_pred"]["ahead"], probe_means["raw"]["ahead"])
+    add("ahead:jepa_pred>ae", probe_means["jepa_pred"]["ahead"], probe_means["ae"]["ahead"])
+    add("dmid:jepa_pred>raw", probe_means["jepa_pred"]["dmid"], probe_means["raw"]["dmid"])
+    add("dmid:jepa_pred>ae", probe_means["jepa_pred"]["dmid"], probe_means["ae"]["dmid"])
 
     def wealth(block, name):
-        return metric_matrix(block[name], "wealth")
+        out = np.full(len(C.TRAIN_SEEDS), np.nan)
+        for row in block[name]["per_seed"]:
+            if 0 <= int(row["seed"]) < len(out) and row["wealth"] is not None:
+                out[int(row["seed"])] = row["wealth"]
+        return out
 
-    add("policy", "ppo_jepa>ppo_raw", compare(wealth(hawkes_eval, "ppo_jepa"), wealth(hawkes_eval, "ppo_raw"), rng))
-    add("policy", "ppo_jepa>as", compare(wealth(hawkes_eval, "ppo_jepa"), wealth(hawkes_eval, "as"), rng))
-    add("policy", "planner>ppo_raw", compare(wealth(hawkes_eval, "planner"), wealth(hawkes_eval, "ppo_raw"), rng))
-    add("policy", "planner>as", compare(wealth(hawkes_eval, "planner"), wealth(hawkes_eval, "as"), rng))
+    add("ppo_jepa>ppo_raw", wealth(hawkes_eval, "ppo_jepa"), wealth(hawkes_eval, "ppo_raw"))
+    add("ppo_jepa>as", wealth(hawkes_eval, "ppo_jepa"), wealth(hawkes_eval, "as"))
+    add("planner>ppo_raw", wealth(hawkes_eval, "planner"), wealth(hawkes_eval, "ppo_raw"))
+    add("planner>as", wealth(hawkes_eval, "planner"), wealth(hawkes_eval, "as"))
     h_lat = np.asarray(wealth(hawkes_eval, "ppo_jepa")) - np.asarray(wealth(hawkes_eval, "ppo_raw"))
     p_lat = np.asarray(wealth(pois_eval, "ppo_jepa")) - np.asarray(wealth(pois_eval, "ppo_raw"))
     h_pl = np.asarray(wealth(hawkes_eval, "planner")) - np.asarray(wealth(hawkes_eval, "ppo_raw"))
     p_pl = np.asarray(wealth(pois_eval, "planner")) - np.asarray(wealth(pois_eval, "ppo_raw"))
-    add("flow", "latent_advantage_hawkes>poisson", compare(h_lat, p_lat, rng))
-    add("flow", "planner_advantage_hawkes>poisson", compare(h_pl, p_pl, rng))
-    for family in families.values():
-        pvalues = [item["p_bootstrap"] if item["p_bootstrap"] is not None and np.isfinite(item["p_bootstrap"]) else 1.0 for item in family]
-        adjusted = holm(pvalues)
-        for item, p_adj in zip(family, adjusted):
-            item["p_holm"] = float(p_adj)
-            item["sign"] = "positive" if item["diff"] > 0 else "negative"
-            item["verdict"] = "supported" if item["diff"] > 0 and item["p_holm"] < 0.05 else (
-                "suggestive" if item["diff"] > 0 and item["lo"] > 0 else "not supported"
-            )
+    add("latent_advantage_hawkes>poisson", h_lat, p_lat)
+    add("planner_advantage_hawkes>poisson", h_pl, p_pl)
+    adjusted = holm([item["p_t"] for item in tests])
+    for item, p_adj in zip(tests, adjusted):
+        item["p_holm"] = float(p_adj)
+        item["verdict"] = verdict(item["diff"], item["p_t"], item["p_holm"])
+
+    print("ablations", flush=True)
+    ablations = ablation_rows(train_traj, test_traj, held_traj)
+    curves = {}
+    for row in trained:
+        if row["flow"] == "hawkes":
+            curves.setdefault(row["kind"], []).append(row["curve"])
 
     payload.update({
         "hawkes_eval": hawkes_eval,
         "poisson_eval": pois_eval,
-        "families": families,
-        "probes_hawkes": [{
-            "fill": item["fill"], "ahead": item["ahead"], "dmid": item["dmid"], "latent": item["latent"],
-            "fill_base_rate": item["fill_base_rate"],
-        } for item in learned_h["probes"]],
-        "probes_poisson": [{
-            "fill": item["fill"], "ahead": item["ahead"], "dmid": item["dmid"], "latent": item["latent"],
-            "fill_base_rate": item["fill_base_rate"],
-        } for item in learned_p["probes"]],
-        "curves": learned_h["curves"],
-    })
-    save(payload)
-    print("checkpoint after policy evaluation", flush=True)
-
-    print("representation ablations", flush=True)
-    ablations = {}
-    for name, kwargs in (
-        ("no_ema", {"use_ema": False}),
-        ("no_action", {"use_action": False}),
-        ("no_vicreg", {"use_vicreg": False}),
-        ("latent_8", {"latent": 8}),
-        ("latent_32", {"latent": 32}),
-    ):
-        model, _loss = train_jepa(hawkes_train["context"], hawkes_train["action"], hawkes_train["future"], 0, **kwargs)
-        ablations[name] = evaluate_probe(model, learned_h["aes"][0], hawkes_train, hawkes_test)
-    horizon_rows = supervised_arrays(collect(kernel, marks, C.TRAIN_SEEDS, C.JEPA_STEPS), 4)
-    horizon_test = supervised_arrays(collect(kernel, marks, C.PROBE_SEEDS, C.JEPA_STEPS), 4)
-    model_h, _loss = train_jepa(horizon_rows["context"], horizon_rows["action"], horizon_rows["future"], 0)
-    ablations["horizon_4"] = evaluate_probe(model_h, learned_h["aes"][0], horizon_rows, horizon_test)
-
-    print("sensitivity", flush=True)
-    sensitivity = {}
-    scenarios = {
-        "fee_0.5": ({}, {"fee": 0.5}),
-        "latency_5": ({}, {"latency": 5}),
-        "alpha_0.75": ({"alpha_scale": 0.75}, {}),
-        "alpha_high": ({"alpha_scale": 0.9 / max(kernel.rho, 1e-6)}, {}),
-        "toxic_markets": ({"market_scale": 2.0}, {}),
-    }
-    base_agents = {
-        "ppo_raw": learned_h["ppo_raw"],
-        "ppo_jepa": learned_h["ppo_jepa"],
-        "as": scripted_h["as"],
-    }
-    for name, (k_kw, e_kw) in scenarios.items():
-        print(f"  {name}", flush=True)
-        kern = scale_kernel(kernel, **k_kw) if k_kw else kernel
-        sensitivity[name] = {}
-        sensitivity[name]["ppo_raw"] = pack_method(score_trained(base_agents["ppo_raw"], kern, marks, 1, **e_kw))
-        sensitivity[name]["ppo_jepa"] = pack_method(score_trained(base_agents["ppo_jepa"], kern, marks, 1, **e_kw))
-        sensitivity[name]["as"] = pack_method(score_scripted(base_agents["as"], kern, marks, 1, **e_kw))
-    print("  poisson transfer", flush=True)
-    sensitivity["poisson_transfer"] = {
-        "ppo_raw": pack_method(score_trained(learned_h["ppo_raw"], pois, marks, 1)),
-        "ppo_jepa": pack_method(score_trained(learned_h["ppo_jepa"], pois, marks, 1)),
-        "as": pack_method(score_scripted(scripted_h["as"], pois, marks, 1)),
-    }
-
-    print("replay", flush=True)
-    low, high, n_prices = price_span([C.FIT_WINDOW, C.REPLAY_WINDOW, C.OOD_WINDOW])
-    origin = low // C.LOBSTER_TICK - 200
-    levels = int(high // C.LOBSTER_TICK - origin + 400)
-    panel = {
-        "hold": scripted_h["hold"],
-        "fixed": scripted_h["fixed"],
-        "as": scripted_h["as"],
-        "ppo_jepa": learned_h["ppo_jepa"][0],
-        "planner": learned_h["planner"][0],
-    }
-    replay = run_panel_safe(panel, C.REPLAY_WINDOW, origin, levels)
-    ood = run_panel_safe(panel, C.OOD_WINDOW, origin, levels)
-
-    checks = {
-        "far_quote": far_quote_check(kernel, marks),
-        "as_hawkes": {"chosen": list(as_h), "grid": as_table_h},
-        "as_poisson": {"chosen": list(as_p), "grid": as_table_p},
-        "lin_hawkes": {"chosen": list(lin_h), "grid": lin_table_h},
-        "jepa_rank": [probe["latent"] for probe in learned_h["probes"]],
-        "no_vicreg_rank": ablations["no_vicreg"]["latent"],
-        "capacity_rejects_hawkes": sum(int(hawkes_eval[name]["per_seed"][i]["capacity_rejects"] or 0) for name in hawkes_eval for i in range(5)),
-        "price_messages": int(n_prices),
-        "levels": levels,
-    }
-    versions = {
-        "numpy": np.__version__,
-        "torch": torch.__version__,
-        "python_threads": 4,
-    }
-    payload.update({
-        "hawkes_eval": hawkes_eval,
-        "poisson_eval": pois_eval,
-        "families": families,
-        "ablations": {name: {"fill": item["fill"], "ahead": item["ahead"], "dmid": item["dmid"], "latent": item["latent"]} for name, item in ablations.items()},
-        "probes_hawkes": [{
-            "fill": item["fill"], "ahead": item["ahead"], "dmid": item["dmid"], "latent": item["latent"],
-            "fill_base_rate": item["fill_base_rate"],
-        } for item in learned_h["probes"]],
-        "probes_poisson": [{
-            "fill": item["fill"], "ahead": item["ahead"], "dmid": item["dmid"], "latent": item["latent"],
-            "fill_base_rate": item["fill_base_rate"],
-        } for item in learned_p["probes"]],
-        "curves": learned_h["curves"],
-        "sensitivity": sensitivity,
-        "replay": replay,
-        "ood_replay": ood,
-        "checks": checks,
-        "versions": versions,
+        "tests": tests,
+        "families": {"confirmatory": tests},
+        "probe_means": {kind: {target: probe_means[kind][target] for target in probe_means[kind]} for kind in probe_means},
+        "ablations": ablations,
+        "curves": curves,
+        "checks": {
+            "as_hawkes": {"chosen": list(as_params), "grid": as_table},
+            "as_poisson": {"chosen": list(as_params_p), "grid": as_table_p},
+            "lin_hawkes": {"chosen": list(lin_params), "grid": lin_table},
+            "far_quote": far_check(base),
+            "jepa_rank": latent_rank(models[0], test_wds),
+            "no_vicreg_rank": ablations.get("no_ortho", {}).get("latent"),
+        },
+        "budget": {
+            "ppo_updates": C.PPO_UPDATES,
+            "ppo_rollout": C.PPO_ROLLOUT,
+            "env_steps": C.PPO_UPDATES * C.PPO_ROLLOUT,
+            "seeds": len(C.TRAIN_SEEDS),
+            "eval_episodes": C.N_EVAL,
+            "jepa_lead": C.JEPA_LEAD,
+            "hypotheses_commit": C.HYPOTHESES_COMMIT,
+        },
+        "versions": {"torch": torch.__version__, "numpy": np.__version__},
         "seconds": time.time() - started,
-        "spec_commit": "156940cae101b48aead9350951c4d79e69bf3c1c",
     })
     save(payload)
     write_outputs(payload, ROOT)
     print(f"done in {payload['seconds']:.1f}s", flush=True)
 
 
-def run_panel_safe(agents, window, origin, levels):
-    from research.replay import run_panel
-    try:
-        return run_panel(agents, window[0], window[1], origin, levels)
-    except Exception as exc:
-        return {"error": str(exc)}
+def embed_batch_ae(ae, windows):
+    import torch as _torch
+    with _torch.no_grad():
+        return ae.encoder(_torch.tensor(np.asarray(windows), dtype=_torch.float32)).numpy()
+
+
+def _reward_proxy(frame):
+    # One-step stand-in available without storing reward: fill minus a queue penalty.
+    return frame["fill"] - 0.01 * frame["ahead"]
+
+
+def tune_as(base):
+    from research.baselines import Scripted
+    from research.eval import run_episode
+    from research.workers import _build
+
+    best, best_score, table = None, -1e18, []
+    for params in as_grid():
+        agent = Scripted(avellaneda_stoikov(*params), "as")
+        scores = []
+        for index in range(C.AS_TUNE_EPISODES):
+            env = _build(base, 7000 + index)
+            scores.append(run_episode(env, agent, 7000 + index)["wealth"])
+        mean = float(np.mean(scores))
+        table.append({"params": list(params), "train_wealth": mean})
+        if mean > best_score:
+            best, best_score = params, mean
+    return best, table
+
+
+def tune_lin(base):
+    from research.baselines import Scripted
+    from research.eval import run_episode
+    from research.workers import _build
+
+    best, best_score, table = None, -1e18, []
+    for params in lin_grid():
+        agent = Scripted(linear_inventory(*params), "lin")
+        scores = []
+        for index in range(C.AS_TUNE_EPISODES):
+            env = _build(base, 8000 + index)
+            scores.append(run_episode(env, agent, 8000 + index)["wealth"])
+        mean = float(np.mean(scores))
+        table.append({"params": list(params), "train_wealth": mean})
+        if mean > best_score:
+            best, best_score = params, mean
+    return best, table
+
+
+def far_check(base):
+    from research.workers import _build
+    env = _build(base, 7)
+    info = env.force_episode(1000, 1000)
+    return {"far_reward": info["reward"], "far_filled": info["filled"]}
+
+
+def latent_rank(model, frame):
+    from research.jepa import latent_stats
+    return latent_stats(embed_batch(model, frame["context"]))
+
+
+def _mean_dict(scores):
+    vals = list(scores.values())
+    return float(np.mean(vals)) if vals else None, len(vals)
+
+
+def ablation_rows(train_traj, test_traj, held_traj):
+    from research.jepa import latent_stats
+    train_w = windows_from(train_traj, C.JEPA_LEAD)
+    test_w = windows_from(test_traj, C.JEPA_LEAD)
+    rows = {}
+    variants = {
+        "full": dict(split=True, use_ortho=True, use_cliff=True, use_action=True),
+        "no_split": dict(split=False, use_ortho=False, use_cliff=True, use_action=True),
+        "no_ortho": dict(split=True, use_ortho=False, use_cliff=True, use_action=True),
+        "no_cliff": dict(split=True, use_ortho=True, use_cliff=False, use_action=True),
+        "no_action": dict(split=True, use_ortho=True, use_cliff=True, use_action=False),
+        "no_vicreg": dict(split=True, use_ortho=True, use_cliff=True, use_action=True, use_vicreg=False),
+    }
+    for name, kwargs in variants.items():
+        trained, _loss = train_jepa(train_w["context"], train_w["action"], train_w["future"], 0, cliffs=train_w["cliff"], **kwargs)
+        mean, n = _mean_dict(_fill_auc(trained, train_w, test_w))
+        rows[name] = {"fill_auc_mean": mean, "n": n, "latent": latent_stats(embed_batch(trained, test_w["context"]))}
+    for lead in (0, 16):
+        tr = windows_from(train_traj, lead)
+        te = windows_from(test_traj, lead)
+        trained, _loss = train_jepa(tr["context"], tr["action"], tr["future"], 0, cliffs=tr["cliff"])
+        mean, n = _mean_dict(_fill_auc(trained, tr, te))
+        rows[f"lead_{lead}"] = {"fill_auc_mean": mean, "n": n}
+    held_w = windows_from(held_traj, C.JEPA_LEAD)
+    trained, _loss = train_jepa(train_w["context"], train_w["action"], train_w["future"], 0, cliffs=train_w["cliff"])
+    mean, n = _mean_dict(_fill_auc(trained, train_w, held_w))
+    rows["heldout_opponent"] = {"fill_auc_mean": mean, "n": n}
+    return rows
+
+
+def _fill_auc(model, train_w, test_w):
+    import torch as _torch
+    with _torch.no_grad():
+        z_train = model.encode(_torch.tensor(train_w["context"])).numpy()
+        z_test = model.encode(_torch.tensor(test_w["context"])).numpy()
+        pred_train = model.predictor(_torch.tensor(z_train), _torch.tensor(train_w["action"])).numpy()
+        pred_test = model.predictor(_torch.tensor(z_test), _torch.tensor(test_w["action"])).numpy()
+    return episode_scores(pred_train, train_w["fill"], pred_test, test_w["fill"], test_w["episode"], "auc")
 
 
 if __name__ == "__main__":

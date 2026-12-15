@@ -15,19 +15,22 @@ def decode_action(action):
 
 def join_action():
     n = len(C.OFFSETS)
-    # OFFSETS[1] is the touch (offset 0).
-    return 1 * n + 1
+    index = C.OFFSETS.index(0)
+    return index * n + index
 
 
 def quote_prices(best_bid, best_ask, bid_offset, ask_offset):
+    """Negative offsets price inside the spread. Orders that would cross are pulled back one tick."""
     bid = None if bid_offset is None or best_bid is None else int(best_bid) - int(bid_offset)
     ask = None if ask_offset is None or best_ask is None else int(best_ask) + int(ask_offset)
+    if bid is not None and best_ask is not None and bid >= best_ask:
+        bid = int(best_ask) - 1
+    if ask is not None and best_bid is not None and ask <= best_bid:
+        ask = int(best_bid) + 1
     if bid is not None and ask is not None and bid >= ask:
         return None, None
-    if bid is not None and best_ask is not None and bid >= best_ask:
-        return None, ask
-    if ask is not None and best_bid is not None and ask <= best_bid:
-        return bid, None
+    if bid is not None and bid <= 0:
+        bid = None
     return bid, ask
 
 

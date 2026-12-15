@@ -50,7 +50,34 @@ def _bootstrap_p(diff, rng):
     }
 
 
-def paired_test(left, right, rng):
+def paired_t_test(left, right):
+    """Primary comparison: paired t-test, Student interval, Cohen dz."""
+    a = np.asarray(left, dtype=np.float64)
+    b = np.asarray(right, dtype=np.float64)
+    mask = np.isfinite(a) & np.isfinite(b)
+    a, b = a[mask], b[mask]
+    n = int(a.size)
+    if n == 0:
+        return {"diff": None, "n": 0, "p_t": 1.0, "cohen_dz": None, "lo": None, "hi": None}
+    diff = a - b
+    mean = float(diff.mean())
+    if n < 2 or float(diff.std(ddof=1)) == 0.0:
+        return {"diff": mean, "n": n, "p_t": 1.0, "cohen_dz": None, "lo": None, "hi": None}
+    std = float(diff.std(ddof=1))
+    crit = float(stats.t.ppf(0.975, n - 1))
+    half = crit * std / np.sqrt(n)
+    pvalue = float(stats.ttest_rel(a, b).pvalue)
+    return {
+        "diff": mean,
+        "n": n,
+        "p_t": pvalue,
+        "cohen_dz": float(mean / std),
+        "lo": mean - half,
+        "hi": mean + half,
+    }
+
+
+def paired_test(left, right, rng=None):
     a = np.asarray(left, dtype=np.float64)
     b = np.asarray(right, dtype=np.float64)
     mask = np.isfinite(a) & np.isfinite(b)

@@ -25,7 +25,7 @@ class MarketMakingEnv(gym.Env):
 
     metadata = {"render_modes": []}
 
-    def __init__(self, kernel, marks, seed=0, fee=C.FEE, latency=C.LATENCY, phi=C.PHI, episode_steps=C.EPISODE_STEPS, events_per_step=C.EVENTS_PER_STEP):
+    def __init__(self, kernel, marks, seed=0, fee=C.FEE, latency=C.LATENCY, phi=C.PHI, episode_steps=C.EPISODE_STEPS, events_per_step=C.EVENTS_PER_STEP, opponent="none", state_dependent=False, gate_params=None):
         self.kernel_template = kernel
         self.marks = marks
         self.fee = float(fee)
@@ -33,6 +33,9 @@ class MarketMakingEnv(gym.Env):
         self.phi = float(phi)
         self.episode_steps = int(episode_steps)
         self.events_per_step = int(events_per_step)
+        self.opponent = opponent
+        self.state_dependent = bool(state_dependent)
+        self.gate_params = gate_params
         self.base_seed = int(seed)
         self.action_space = spaces.Discrete(N_ACTIONS)
         self.observation_space = spaces.Box(-np.inf, np.inf, shape=(OBS_DIM,), dtype=np.float32)
@@ -47,7 +50,12 @@ class MarketMakingEnv(gym.Env):
             self.base_seed += 1
         self._rng = np.random.default_rng(self.base_seed)
         self.book = Book.sim()
-        self.flow = Flow(self.book, self.kernel_template.clone(), self.marks, self._rng)
+        self.flow = Flow(
+            self.book, self.kernel_template.clone(), self.marks, self._rng,
+            state_dependent=self.state_dependent, gate_params=self.gate_params,
+        )
+        self.opp_bid = None
+        self.opp_ask = None
         for _ in range(C.BURN_IN):
             self.flow.next_event()
         self.step_i = 0
@@ -123,38 +131,80 @@ class MarketMakingEnv(gym.Env):
         self.bid_id = None
         self.ask_id = None
 
+    def _keep_or_replace(self, current, is_buy, price, offset, size):
+        if current is not None and self.book.live(current):
+            state = self.book.queue(current)
+            if state["price"] == int(price):
+                return current, offset
+            self.book.cancel(current)
+            self.flow.forget(current)
+        order_id = self.flow.alloc()
+        self.book.add_limit(order_id, int(price), int(size), is_buy)
+        self._apply_receipts(self.book.drain())
+        if self.book.live(order_id):
+            state = self.book.queue(order_id)
+            self.flow.track(order_id, is_buy, state["price"], agent=True)
+            return order_id, offset
+        return None, None
+
     def _post(self, bid_offset, ask_offset):
         if self.inventory >= C.INV_LIMIT:
             bid_offset = None
         if self.inventory <= -C.INV_LIMIT:
             ask_offset = None
-        self._pull()
         best_bid, best_ask, _spread, _mid = self.book.touch()
         bid_px, ask_px = quote_prices(best_bid, best_ask, bid_offset, ask_offset)
         self.bid_offset = None
         self.ask_offset = None
-        if bid_px is not None:
-            self.bid_id = self.flow.alloc()
-            self.book.add_limit(self.bid_id, bid_px, C.QUOTE_SIZE, True)
-            self._apply_receipts(self.book.drain())
-            if self.book.live(self.bid_id):
-                state = self.book.queue(self.bid_id)
-                self.flow.track(self.bid_id, True, state["price"], agent=True)
-                self.bid_offset = bid_offset
-            else:
+        if bid_px is None:
+            if self.bid_id is not None:
+                if self.book.live(self.bid_id):
+                    self.book.cancel(self.bid_id)
+                self.flow.forget(self.bid_id)
                 self.bid_id = None
-            if self.book.capacity_rejects():
-                raise RuntimeError("capacity reject while posting the bid")
-        if ask_px is not None:
-            self.ask_id = self.flow.alloc()
-            self.book.add_limit(self.ask_id, ask_px, C.QUOTE_SIZE, False)
-            self._apply_receipts(self.book.drain())
-            if self.book.live(self.ask_id):
-                state = self.book.queue(self.ask_id)
-                self.flow.track(self.ask_id, False, state["price"], agent=True)
-                self.ask_offset = ask_offset
-            else:
+        else:
+            self.bid_id, self.bid_offset = self._keep_or_replace(self.bid_id, True, bid_px, bid_offset, C.QUOTE_SIZE)
+        if ask_px is None:
+            if self.ask_id is not None:
+                if self.book.live(self.ask_id):
+                    self.book.cancel(self.ask_id)
+                self.flow.forget(self.ask_id)
                 self.ask_id = None
+        else:
+            self.ask_id, self.ask_offset = self._keep_or_replace(self.ask_id, False, ask_px, ask_offset, C.QUOTE_SIZE)
+        if self.book.capacity_rejects():
+            raise RuntimeError("capacity reject while posting")
+
+    def _refresh_opponent(self):
+        if self.opponent == "none":
+            return
+        for order_id in (self.opp_bid, self.opp_ask):
+            if order_id is not None and self.book.live(order_id):
+                self.book.cancel(order_id)
+                self.flow.forget(order_id)
+        self.opp_bid = self.opp_ask = None
+        best_bid, best_ask, _spread, _mid = self.book.touch()
+        if self.opponent == "skew":
+            bid_off, ask_off, size = 2, 2, 4
+        else:
+            bid_off, ask_off, size = 0, 0, 2
+        bid_px, ask_px = quote_prices(best_bid, best_ask, bid_off, ask_off)
+        if bid_px is not None:
+            self.opp_bid = self.flow.alloc()
+            self.book.add_limit(self.opp_bid, bid_px, size, True)
+            self.book.drain()
+            if self.book.live(self.opp_bid):
+                self.flow.track(self.opp_bid, True, bid_px, agent=False)
+            else:
+                self.opp_bid = None
+        if ask_px is not None:
+            self.opp_ask = self.flow.alloc()
+            self.book.add_limit(self.opp_ask, ask_px, size, False)
+            self.book.drain()
+            if self.book.live(self.opp_ask):
+                self.flow.track(self.opp_ask, False, ask_px, agent=False)
+            else:
+                self.opp_ask = None
 
     def _offsets(self, action):
         if isinstance(action, tuple):
@@ -209,6 +259,7 @@ class MarketMakingEnv(gym.Env):
         )
 
     def step(self, action):
+        self._refresh_opponent()
         start_t = self.flow.t
         start_wealth = self._wealth()
         self.prev_mid = self.last_mid
@@ -236,7 +287,8 @@ class MarketMakingEnv(gym.Env):
         self._step_dt = dt
         mid_now = self._reference_mid()
         if self.prev_mid is not None and dt > 0:
-            self._sigma_samples.append((mid_now - self.prev_mid) ** 2 / dt)
+            delta = float(np.clip(mid_now - self.prev_mid, -5.0, 5.0))
+            self._sigma_samples.append(delta ** 2 / dt)
             window = self._sigma_samples[-20:]
             if len(window) >= 3:
                 self.sigma = float(np.sqrt(np.mean(window))) + 1e-3

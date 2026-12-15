@@ -48,6 +48,27 @@ class ExpHawkes:
     def intensity(self):
         return self.mu + np.sum(self.alpha * self.S, axis=1)
 
+    def sample_gated(self, rng, gate):
+        """Ogata step with a positive state multiplier that is constant between events."""
+        gate = np.maximum(np.asarray(gate, dtype=np.float64), 1e-6)
+        elapsed = 0.0
+        rejects = 0
+        while True:
+            lam = np.maximum(self.intensity(), 0.0) * gate
+            scale = float(lam.sum())
+            dt = float(rng.exponential(1.0 / scale))
+            elapsed += dt
+            self.S *= np.exp(-self.beta * dt)
+            lam2 = np.maximum(self.intensity(), 0.0) * gate
+            scale2 = float(lam2.sum())
+            if float(rng.random()) * scale <= scale2:
+                kind = int(rng.choice(self.d, p=lam2 / scale2))
+                self.S[:, kind] += 1.0
+                return elapsed, kind
+            rejects += 1
+            if rejects > 10000:
+                raise RuntimeError("Ogata thinning did not accept an event")
+
     def sample(self, rng):
         # Rejected proposals still consume time. Return the full wait.
         elapsed = 0.0
@@ -154,12 +175,21 @@ class Flow:
     reference price by emptying the book.
     """
 
-    def __init__(self, book, kernel, marks, rng, anchor=C.SIM_ANCHOR):
+    def __init__(self, book, kernel, marks, rng, anchor=C.SIM_ANCHOR, state_dependent=False, gate_params=None):
         self.book = book
         self.kernel = kernel
         self.marks = marks
         self.rng = rng
         self.anchor = int(anchor)
+        self.state_dependent = bool(state_dependent)
+        self.gate_params = gate_params or {
+            "n_ref": 8.0,
+            "spread_ref": 10.0,
+            "cancel_power": 0.4,
+            "limit_power": 0.4,
+            "market_power": 0.3,
+            "spread_power": 0.3,
+        }
         self.t = 0.0
         self.next_id = 1
         self.bids = _Side()
@@ -304,8 +334,30 @@ class Flow:
                 price = other + 1
         return self._post_limit(is_buy, price, self.marks.size(self.rng))
 
+    def gate(self):
+        if not self.state_dependent:
+            return np.ones(self.kernel.d, dtype=np.float64)
+        params = self.gate_params
+        n_bid = max(len(self.bids), 1)
+        n_ask = max(len(self.asks), 1)
+        _bid, _ask, spread, _mid = self.book.touch()
+        spread = 1.0 if spread is None else max(float(spread), 1.0)
+        n_ref = max(float(params["n_ref"]), 1.0)
+        spread_ref = max(float(params["spread_ref"]), 1.0)
+        gate = np.ones(self.kernel.d, dtype=np.float64)
+        gate[CANCEL_BID] = (n_bid / n_ref) ** float(params["cancel_power"])
+        gate[CANCEL_ASK] = (n_ask / n_ref) ** float(params["cancel_power"])
+        gate[LIMIT_BID] = (n_ref / n_bid) ** float(params["limit_power"]) * (spread / spread_ref) ** float(params["spread_power"])
+        gate[LIMIT_ASK] = (n_ref / n_ask) ** float(params["limit_power"]) * (spread / spread_ref) ** float(params["spread_power"])
+        gate[MARKET_BUY] = (n_ref / n_ask) ** float(params["market_power"])
+        gate[MARKET_SELL] = (n_ref / n_bid) ** float(params["market_power"])
+        return np.clip(gate, 0.3, 3.0)
+
     def next_event(self):
-        dt, kind = self.kernel.sample(self.rng)
+        if self.state_dependent:
+            dt, kind = self.kernel.sample_gated(self.rng, self.gate())
+        else:
+            dt, kind = self.kernel.sample(self.rng)
         self.t += dt
         if kind == LIMIT_BID:
             receipts = self._limit(True)

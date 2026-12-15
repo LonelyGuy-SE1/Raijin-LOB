@@ -298,10 +298,10 @@ def bin_series(times, horizon, width=1.0):
     return np.bincount(idx, minlength=n)[:n].astype(np.float64)
 
 
-def simulate_path(kernel, marks, seed, horizon):
+def simulate_path(kernel, marks, seed, horizon, state_dependent=False, gate_params=None):
     rng = np.random.default_rng(seed)
     book = Book.sim()
-    flow = Flow(book, kernel.clone(), marks, rng)
+    flow = Flow(book, kernel.clone(), marks, rng, state_dependent=state_dependent, gate_params=gate_params)
     times, spreads, mids = [], [], []
     while flow.t < horizon and flow.events < 250000:
         flow.next_event()
